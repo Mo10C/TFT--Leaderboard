@@ -327,7 +327,7 @@
 <div id="toast"></div>
 
 <script src="config.js"></script>
-<script src="core.js?v=cup16"></script>
+<script src="core.js?v=cup17"></script>
 <script>
 (function(){
   "use strict";
@@ -909,7 +909,7 @@
   $("clearSeats").onclick = () => {
     if (!confirm("席の配置と順位をすべて消します。よろしいですか？")) return;
     const s = store.state;
-    for (let m = 0; m < s.matchCount; m++) store.clearMatchSeats(m);
+    for (let m = 0; m < s.matchCount; m++) store.clearMatchSeats(m, { force: true });
     toast("配置と順位を消しました");
   };
 

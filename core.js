@@ -18,6 +18,9 @@
        roster:[player], matches:[{ tables:[{seats[8], placements{}}], present }],
        updatedAt }
      present: pid配列（null=全員参加）
+     matches[].recordedAt : 「この試合を記録する」を押した時刻（未記録なら無し）。
+                            記録済みの試合は、取り消すまで席・順位・出欠を変えられない。
+     tables[].riotMatch   : 順位を自動取得した対戦のID（同じ対戦を2回使わないため）
 
    ★ 権限（v2.1 で追加）:
      store.setActor({ pid, isAdmin }) を呼んでから使う。
@@ -588,6 +591,21 @@
       return false;
     }
     function guard(op) { return actor.isAdmin ? true : deny(op); }
+    // 記録済みの試合は、記録を取り消すまで動かせない
+    function locked(mt) {
+      if (!isRecorded(mt)) return false;
+      try {
+        window.dispatchEvent(new CustomEvent("lb-denied", {
+          detail: { msg: "この試合は記録済みです。直すときは「記録を取り消して直す」を押してください" }
+        }));
+      } catch (e) { }
+      return true;
+    }
+    function resetTable(tb) {
+      tb.seats = new Array(slotCount(state)).fill(null);
+      tb.placements = {};
+      delete tb.riotMatch;
+    }
 
     async function init() {
       gkey = gkOrThrow();
@@ -690,8 +708,9 @@
           let tb = s.matches[m].tables[t];
           if (!tb) { tb = emptyTable(s.mode); s.matches[m].tables[t] = tb; }
           if (!Array.isArray(tb.seats)) tb.seats = new Array(slots).fill(null);
-          // モードを切り替えたあとなど、席の数が合わなければ入れ直す
-          tb.seats = tb.seats.filter(id => id && unitOk(id));
+          // 空席の位置はそのまま残す。席の数が多すぎるとき（モード切り替え後など）だけ詰める
+          tb.seats = tb.seats.map(id => (id && unitOk(id)) ? id : null);
+          if (tb.seats.length > slots) tb.seats = tb.seats.filter(Boolean);
           while (tb.seats.length < slots) tb.seats.push(null);
           tb.seats.length = slots;
           if (!tb.placements || typeof tb.placements !== "object") tb.placements = {};
@@ -776,18 +795,16 @@
       const mc = Math.max(1, (patch.matchCount != null ? patch.matchCount : state.matchCount) | 0);
       const tc = Math.max(1, (patch.tableCount != null ? patch.tableCount : state.tableCount) | 0);
       // 既存データ温存でリサイズ
-      const next = buildMatches(mc, tc);
+      const next = buildMatches(mc, tc, state.mode);
       for (let m = 0; m < mc; m++) {
         const om = state.matches[m];
         if (!om) continue;
         for (let t = 0; t < tc; t++) {
           const old = om.tables[t];
-          if (old) {
-            if (Array.isArray(old.seats)) next[m].tables[t].seats = old.seats.slice(0, SEATS_PER_TABLE);
-            if (old.placements) next[m].tables[t].placements = old.placements;
-          }
+          if (old) next[m].tables[t] = old;
         }
         next[m].present = om.present || null;
+        if (isRecorded(om)) next[m].recordedAt = om.recordedAt;
       }
       state.matches = next;
       state.matchCount = mc;
@@ -973,10 +990,8 @@
       // 席に入るものが変わる（選手 ↔ チーム）ので、配置と順位はいったん白紙にする
       state.matches.forEach(mt => {
         mt.present = null;
-        mt.tables.forEach(tb => {
-          tb.seats = new Array(slotCount(state)).fill(null);
-          tb.placements = {};
-        });
+        delete mt.recordedAt;
+        mt.tables.forEach(resetTable);
       });
       save();
     }
@@ -1078,13 +1093,14 @@
 
     /* ---- 席・順位 ---- */
     function assignSeat(matchIdx, tableIdx, seatIdx, pid) {
-      if (!guard("席の配置")) return;
+      if (!guard("席の配置") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       const kicked = tb.seats[seatIdx] || null;       // そこに座っていた人（居れば押し出される）
       // 同じ試合で既に座っていたら外す
       state.matches[matchIdx].tables.forEach(x => {
         const i = x.seats.indexOf(pid);
         if (i >= 0) x.seats[i] = null;
+        if (x !== tb) delete x.placements[pid];   // 別の卓で入れた順位は持ち越さない
       });
       tb.seats[seatIdx] = pid;
       if (kicked && kicked !== pid) {
@@ -1093,7 +1109,7 @@
       save();
     }
     function clearSeat(matchIdx, tableIdx, seatIdx) {
-      if (!guard("席のクリア")) return;
+      if (!guard("席のクリア") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       const pid = tb.seats[seatIdx];
       tb.seats[seatIdx] = null;
@@ -1106,7 +1122,7 @@
     function moveSeat(matchIdx, fromT, fromS, toT, toS) {
       if (!guard("席の入れ替え")) return;
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const a = mt.tables[fromT], b = mt.tables[toT];
       if (!a || !b) return;
       if (fromT === toT && fromS === toS) return;
@@ -1124,7 +1140,7 @@
     function unseatPlayer(matchIdx, pid) {
       if (!guard("席から外す")) return;
       const mt = state.matches[matchIdx];
-      if (!mt || !pid) return;
+      if (!mt || !pid || locked(mt)) return;
       mt.tables.forEach(tb => {
         const i = tb.seats.indexOf(pid);
         if (i >= 0) tb.seats[i] = null;
@@ -1133,22 +1149,60 @@
       save();
     }
     function setPlacement(matchIdx, tableIdx, pid, rank) {
-      if (!guard("順位の入力")) return;
+      if (!guard("順位の入力") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       if (rank) tb.placements[pid] = rank | 0;
       else delete tb.placements[pid];
       save();
     }
-    function clearMatchSeats(matchIdx) {
+    // 自動取得で使った対戦のIDを卓に控える
+    function setTableSource(matchIdx, tableIdx, riotMatchId) {
+      if (!guard("順位の入力") || locked(state.matches[matchIdx])) return;
+      state.matches[matchIdx].tables[tableIdx].riotMatch = String(riotMatchId || "");
+      save();
+    }
+    // opts.force … 記録済みの試合も、記録ごと消す（管理画面の一括クリア用）
+    function clearMatchSeats(matchIdx, opts) {
       if (!guard("配置のクリア")) return;
       const mt = state.matches[matchIdx];
       if (!mt) return;
-      mt.tables.forEach(tb => { tb.seats = new Array(slotCount(state)).fill(null); tb.placements = {}; });
+      if (opts && opts.force) delete mt.recordedAt;
+      if (locked(mt)) return;
+      mt.tables.forEach(resetTable);
       save();
     }
     function clearAllResults() {
       if (!guard("全結果のクリア")) return;
-      state.matches.forEach(mt => mt.tables.forEach(tb => { tb.placements = {}; }));
+      state.matches.forEach(mt => {
+        delete mt.recordedAt;
+        mt.tables.forEach(tb => { tb.placements = {}; delete tb.riotMatch; });
+      });
+      save();
+    }
+
+    /* ---- 試合の記録 ----
+       順位を入れ終わった試合を確定する。確定した試合は動かせなくなるので、
+       次の試合の「ポイントが近い順」の元になるptがあとからずれない。
+       戻り値 { ok, reason:"empty"|"norank"|"dup"|"missing", check } */
+    function recordMatch(matchIdx, opts) {
+      if (!guard("試合の記録")) return { ok: false, reason: "denied" };
+      const mt = state.matches[matchIdx];
+      if (!mt || locked(mt)) return { ok: false, reason: "denied" };
+      const check = matchCheck(state, matchIdx);
+      const ng = reason => ({ ok: false, reason, check });
+      if (!check.seated) return ng("empty");
+      if (!check.ranked) return ng("norank");
+      if (check.dups.length) return ng("dup");
+      if (check.missing.length && !(opts && opts.allowMissing)) return ng("missing");
+      mt.recordedAt = Date.now();
+      save();
+      return { ok: true, check };
+    }
+    function reopenMatch(matchIdx) {
+      if (!guard("記録の取り消し")) return;
+      const mt = state.matches[matchIdx];
+      if (!mt) return;
+      delete mt.recordedAt;
       save();
     }
     function resetBoard() {
@@ -1196,7 +1250,7 @@
     function setPresent(matchIdx, pid, on) {
       if (!actor.isAdmin && pid !== actor.pid) return deny("他の選手の出欠変更");
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const uid = unitOfPlayer(state, pid);
       if (!uid) return;                    // ダブルアップでペアが未設定
       const arr = materializePresent(matchIdx);
@@ -1212,7 +1266,7 @@
       if (!guard("出欠の一括変更")) return;
       // pids を渡すとその集合だけを対象にする（ロールフィルタ用）
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const target = Array.isArray(pids)
         ? [...new Set(pids.map(pid => unitOfPlayer(state, pid)).filter(Boolean))]
         : unitsOf(state);
@@ -1229,7 +1283,7 @@
     function setPresentByRole(matchIdx, roleId) {
       if (!guard("ロールによる出欠の一括変更")) return;
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const keep = unitsOf(state).filter(uid =>
         unitPlayers(state, uid).some(p => hasRole(p, roleId)));
       mt.present = keep;
@@ -1243,6 +1297,10 @@
          roleId: roleBalance / roleGroup で使うロールID（roleGroupは省略可）,
          limitRoleId: このロール保持者だけを対象にする（省略可）
        }
+       random      : 完全ランダム
+       points      : それまでの試合の累計ptが近い人どうしを同じ卓へ（同点の並びはランダム）
+       random / points で定員を超えたときは、出場回数が少ない人を優先して座らせる
+       （同じ人が続けて休みにならないように）。
        roleBalance : roleId 保持者を各卓へ均等に散らす（例: コーチを各卓1人ずつ）
        roleGroup   : 同じロールの人を同じ卓へ固める（roleId指定時はそのロール優先、
                      省略時は最上位ロールでグループ化） */
@@ -1251,7 +1309,7 @@
       opts = opts || {};
       const method = opts.method || "random";
       const mt = state.matches[matchIdx];
-      if (!mt) return null;
+      if (!mt || locked(mt)) return null;
       const tableCount = state.tableCount;
       const cap = tableCount * slotCount(state);
 
@@ -1269,22 +1327,6 @@
         }
         return arr;
       };
-      const cumPts = () => {
-        const pts = {};
-        ids.forEach(id => { pts[id] = 0; });
-        for (let m = 0; m < matchIdx; m++) {
-          const pm = state.matches[m];
-          if (!pm) continue;
-          pm.tables.forEach(tb => tb.seats.forEach(uid => {
-            if (uid && pts[uid] != null) {
-              const r = tb.placements[uid];
-              if (r) pts[uid] += pointsFor(state.mode, r);
-            }
-          }));
-        }
-        return pts;
-      };
-
       if (ids.length > cap) { dropped = ids.length - cap; }
 
       // 卓ごとの定員（均等配分）
@@ -1296,7 +1338,7 @@
       }
 
       // 席リセット
-      mt.tables.forEach(tb => { tb.seats = new Array(slotCount(state)).fill(null); tb.placements = {}; });
+      mt.tables.forEach(resetTable);
       const fill = new Array(tableCount).fill(0);
       const put = (t, pid) => {
         if (fill[t] >= counts[t]) return false;
@@ -1304,9 +1346,17 @@
         return true;
       };
 
+      if (method === "random" || method === "points") {
+        shuffle(ids);          // 同点・同回数の並びはここで決まる（sort は順序を保つ）
+        if (ids.length > cap) {
+          const played = gamesBefore(state, matchIdx);
+          ids.sort((a, b) => (played[a] || 0) - (played[b] || 0));
+          ids.length = cap;
+        }
+      }
       if (method === "points") {
-        const pts = cumPts();
-        ids.sort((a, b) => (pts[b] - pts[a]) || (Math.random() - 0.5));
+        const pts = pointsBefore(state, matchIdx);
+        ids.sort((a, b) => (pts[b] || 0) - (pts[a] || 0));
         let idx = 0;
         for (let t = 0; t < tableCount && idx < ids.length; t++)
           while (fill[t] < counts[t] && idx < ids.length) put(t, ids[idx++]);
@@ -1351,14 +1401,13 @@
         for (let t = 0; t < tableCount && idx < flat.length; t++)
           while (fill[t] < counts[t] && idx < flat.length) put(t, flat[idx++]);
       } else {
-        shuffle(ids);
         let idx = 0;
         for (let t = 0; t < tableCount && idx < ids.length; t++)
           while (fill[t] < counts[t] && idx < ids.length) put(t, ids[idx++]);
       }
 
       save();
-      return { assigned: Math.min(ids.length, cap), dropped, capacity: cap };
+      return { assigned: useCount, dropped, capacity: cap };
     }
 
     return {
@@ -1373,6 +1422,7 @@
       assignSeat, clearSeat, moveSeat, unseatPlayer, setPlacement, mergeMembers,
       clearMatchSeats, clearAllResults, resetBoard, importState, loadBoardState,
       setPresent, setAllPresent, setPresentByRole, autoAssign,
+      recordMatch, reopenMatch, setTableSource,
       listBoards, setBoardTitle, setVisibility,
       _persistNow: persist
     };
@@ -1592,6 +1642,43 @@
     return pool.filter(id => set.has(id));
   }
 
+  /* ---- 試合の進行 ---- */
+  function isRecorded(mt) { return !!(mt && mt.recordedAt); }
+
+  // matchIdx より前の試合を { ユニットID: 値 } に足し上げる
+  function sumBefore(state, matchIdx, valueOf) {
+    const out = {};
+    (state.matches || []).slice(0, matchIdx).forEach(mt => mt.tables.forEach(tb => tb.seats.forEach(uid => {
+      if (uid) out[uid] = (out[uid] || 0) + valueOf(tb.placements[uid]);
+    })));
+    return out;
+  }
+  // その試合が始まる時点の累計pt（組卓に使う）
+  function pointsBefore(state, matchIdx) { return sumBefore(state, matchIdx, r => pointsFor(state.mode, r)); }
+  // その試合より前に席に着いた回数
+  function gamesBefore(state, matchIdx) { return sumBefore(state, matchIdx, () => 1); }
+
+  /* 順位の入力もれ・重なりを調べる。
+     { seated, ranked, missing:[{t, uid}], dups:[{t, rank, uids}] } */
+  function matchCheck(state, matchIdx) {
+    const res = { seated: 0, ranked: 0, missing: [], dups: [] };
+    const mt = state.matches[matchIdx];
+    if (!mt) return res;
+    mt.tables.forEach((tb, t) => {
+      const by = {};
+      tb.seats.forEach(uid => {
+        if (!uid) return;
+        res.seated++;
+        const r = tb.placements[uid];
+        if (!r) { res.missing.push({ t, uid }); return; }
+        res.ranked++;
+        (by[r] = by[r] || []).push(uid);
+      });
+      Object.keys(by).forEach(r => { if (by[r].length > 1) res.dups.push({ t, rank: +r, uids: by[r] }); });
+    });
+    return res;
+  }
+
   /* 卓の順位。pid はユニットID（ソロ=選手 / ダブルアップ=チーム）。
      ダブルアップのときは members に2人ぶんの選手が入ります。 */
   function tableStandings(state, matchIdx, tableIdx) {
@@ -1612,7 +1699,8 @@
   }
 
   /* 全体順位。ダブルアップでは「チームの累計pt」になります
-     （ポイントは人ではなくチームに付く、という決めごとのため）。 */
+     （ポイントは人ではなくチームに付く、という決めごとのため）。
+     per[m] は第m+1試合で取ったpt（出ていない・未入力なら null）。 */
   function overallStandings(state) {
     const totals = {};
     const dbl = isDouble(state);
@@ -1620,14 +1708,16 @@
       totals[uid] = {
         pid: uid, id: uid, name: unitName(state, uid),
         members: dbl ? teamMembers(state, uid) : [],
-        points: 0, games: 0
+        points: 0, games: 0, per: state.matches.map(() => null)
       };
     });
-    state.matches.forEach(mt => mt.tables.forEach(tb => {
+    state.matches.forEach((mt, m) => mt.tables.forEach(tb => {
       tb.seats.forEach(uid => {
         if (!uid || !totals[uid]) return;
         const rank = tb.placements[uid];
-        if (rank) { totals[uid].points += pointsFor(state.mode, rank); totals[uid].games += 1; }
+        if (!rank) return;
+        const pt = pointsFor(state.mode, rank);
+        totals[uid].points += pt; totals[uid].games += 1; totals[uid].per[m] = pt;
       });
     }));
     const rows = Object.values(totals).filter(r => r.games > 0 || r.points > 0);
@@ -1710,7 +1800,10 @@
          ・順位が 1〜8 で返ってきたら 1〜4 に直す（ceil(placement/2)）
          ・partner_group_id があれば、2人が同じ組かどうかも確かめる
        ※ Riot 側が 1〜4 と 1〜8 のどちらで返すかは試合によって変わりうるので、
-         その場の最大値を見て決めています。 */
+         その場の最大値を見て決めています。
+
+       opts.exclude … 使わない対戦IDの配列（ほかの試合で反映済みのもの）。
+         同じ顔ぶれで続けて対戦したとき、前の試合の順位を拾わないため。 */
     async autoDetectTable(players, onProgress, opts) {
       opts = opts || {};
       const dbl = opts.mode === "doubleup";
@@ -1735,7 +1828,7 @@
       valid.forEach(p => puOf(p).forEach(u => {
         if (bases.length < 3) bases.push({ pid: p.pid, puuid: u });
       }));
-      const seen = new Set();
+      const seen = new Set(opts.exclude || []);
       let fetched = 0;
       let best = null;
 
@@ -1856,7 +1949,7 @@
 
   /* ---- 公開 ---- */
   window.LBCore = {
-    VERSION: "cup-1.6",           // 各ページはこれを見て core.js が古くないか判定する
+    VERSION: "cup-1.7",           // 各ページはこれを見て core.js が古くないか判定する
     SEATS_PER_TABLE,
     pointsFor, makeStore,
     playerById, nameOf, avatarOf, avatarUrl, setAvatar, avatarHtml,
@@ -1872,6 +1965,7 @@
     teamsOf, teamById, teamOfPlayer, teamMembers, teamLabel, unpairedPlayers,
     unitsOf, unitName, unitPlayers, unitOfPlayer,
     tableStandings, overallStandings,
+    isRecorded, pointsBefore, matchCheck,
     Riot, DiscordAuth, RiotConfig, Session,
     rankLabel, rankColor
   };
