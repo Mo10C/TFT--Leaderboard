@@ -327,7 +327,7 @@
 <div id="toast"></div>
 
 <script src="config.js"></script>
-<script src="core.js?v=cup15"></script>
+<script src="core.js?v=cup17"></script>
 <script>
 (function(){
   "use strict";
@@ -367,8 +367,8 @@
   const IS_ADMIN = C.isAdmin(session);
   if (!IS_ADMIN){
     $("lockWrap").style.display = "";
-    $("lockWho").textContent = "ログイン中: " + (session.discord.name || "—") +
-      "（@" + (session.discord.username || "?") + "）";
+    $("lockWho").textContent = "ログイン中: " + (C.Session.displayName(session) || "—") +
+      (C.Session.hasDiscord(session) ? "（@" + (session.discord.username || "?") + "）" : "（Discord 未ログイン）");
     return;
   }
   $("mainWrap").style.display = "";
@@ -382,7 +382,7 @@
 
   /* ---- Store ---- */
   const store = C.makeStore();
-  store.setActor({ pid: "u_" + session.discord.id, isAdmin: true });
+  store.setActor({ pid: C.Session.toPlayer(session).id, isAdmin: true });
 
   store.init().then(({ mode, boardId }) => {
     $("curBoardBadge").textContent = boardId;
@@ -448,10 +448,7 @@
      チーム（ダブルアップのペア）
      ============================================================= */
   function avatarImg(p){
-    const im = document.createElement("img");
-    im.src = (p && p.discord && p.discord.avatar) || "";
-    im.onerror = function(){ this.style.visibility = "hidden"; };
-    return im;
+    return C.setAvatar(document.createElement("img"), p);
   }
   function renderTeams(){
     const s = store.state;
@@ -645,10 +642,7 @@
       const row = document.createElement("div");
       row.className = "mrow";
 
-      const img = document.createElement("img");
-      img.src = (p.discord && p.discord.avatar) || "";
-      img.onerror = function(){ this.style.visibility = "hidden"; };
-      row.appendChild(img);
+      row.appendChild(avatarImg(p));
 
       const who = document.createElement("div");
       who.className = "who";
@@ -695,7 +689,7 @@
         });
       ks.onchange = () => {
         if (ks.value === "__free"){
-          store.setPlayerKind(p.id, "");
+          store.setPlayerKind(p.id, null);
           toast("本人の選択にもどしました（次のログインで反映）");
         } else {
           store.setPlayerKind(p.id, ks.value);
@@ -915,7 +909,7 @@
   $("clearSeats").onclick = () => {
     if (!confirm("席の配置と順位をすべて消します。よろしいですか？")) return;
     const s = store.state;
-    for (let m = 0; m < s.matchCount; m++) store.clearMatchSeats(m);
+    for (let m = 0; m < s.matchCount; m++) store.clearMatchSeats(m, { force: true });
     toast("配置と順位を消しました");
   };
 

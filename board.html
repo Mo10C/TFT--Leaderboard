@@ -186,6 +186,26 @@ body.dragging .seat{transition:none}
 .dndhint svg{width:16px;height:16px;flex:none;color:var(--accent-2-deep)}
 body.viewer .dndhint{display:none}
 
+/* ---- 試合の進行（卓立て → 順位入力 → 記録）---- */
+.flow{background:var(--surface);border-radius:var(--r-xl);padding:15px 18px;margin-bottom:14px;
+  box-shadow:inset 0 0 0 1px var(--hairline), var(--e2)}
+.flow-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.flow-head b{font-size:14px;font-weight:800;margin-right:4px}
+.fstep{display:inline-flex;align-items:center;height:26px;padding:0 11px;border-radius:var(--r-full);
+  font-size:11.5px;font-weight:700;color:var(--muted);box-shadow:inset 0 0 0 1px var(--hairline-2)}
+.fstep.now{color:var(--accent-deep);background:color-mix(in srgb,var(--accent) 10%,var(--surface));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent)}
+.fstep.done{color:var(--ok);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 45%,transparent)}
+.flow-msg{font-size:12.5px;line-height:1.8;color:var(--muted);margin-top:9px}
+.flow-btns{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:11px}
+.seat .sn small{display:block;font-size:10px;font-weight:700;color:var(--muted);line-height:1.3}
+.seat select.place,.tablecard h3 .mini{flex:none}
+.tablecard h3 .mini{margin-left:auto}
+select.place.dup{box-shadow:inset 0 0 0 1.5px var(--danger);color:var(--danger)}
+body.recorded .pop, body.recorded .seat.filled{cursor:default}
+.tblwrap{overflow-x:auto}
+th.mc,td.mc{text-align:right;white-space:nowrap;color:var(--muted)}
+
 /* ---- 結果 ---- */
 .results{display:grid;gap:15px}
 .rescard{position:relative;background:var(--surface);border-radius:var(--r-xl);padding:18px 20px 16px;
@@ -321,22 +341,22 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     </div>
     <div class="pops" id="pops"></div>
     <div class="assign-row adminonly">
-      <b>自動で組卓</b>
+      <b>立場で組卓</b>
       <select id="assignMethod">
-        <option value="random">完全ランダム</option>
-        <option value="points">pt近い順（2試合目〜）</option>
         <option value="roleBalance">先生 / 生徒 を各卓に均等分散</option>
         <option value="roleGroup">同じ立場どうしを同卓に固める</option>
       </select>
-      <select id="assignRole" style="display:none"></select>
-      <button class="mini grad" id="assignBtn">実行</button>
-      <button class="mini" id="clearSeatsBtn">配置クリア</button>
+      <select id="assignRole"></select>
+      <button class="mini" id="assignBtn">実行</button>
       <span class="hint">「均等分散」= 例）先生を各卓1人ずつ配る／「固める」= 先生は先生、生徒は生徒で同卓</span>
     </div>
   </div>
 
   <!-- 試合タブ -->
   <div class="mtabs" id="mtabs"></div>
+
+  <!-- この試合の進行 -->
+  <div class="flow" id="flow"></div>
 
   <!-- 卓 -->
   <div class="dndhint adminonly" id="dndHint" style="margin:0 0 9px">
@@ -352,7 +372,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
 <div id="toast"></div>
 
 <script src="config.js"></script>
-<script src="core.js?v=cup15"></script>
+<script src="core.js?v=cup17"></script>
 <script>
 (function(){
   const C = window.LBCore;
@@ -361,7 +381,8 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
   /* ---- ログインチェック ---- */
   const session = C.Session.require();
   if (!session) return;
-  const myPid = "u_" + session.discord.id;
+  // 名簿での自分のID。Discordあり／なしで変わるので、描画のたびに store に聞く
+  let myPid = C.Session.toPlayer(session).id;
 
   /* ---- 権限判定（管理者 / 一般プレイヤー）---- */
   const IS_ADMIN = C.isAdmin(session);
@@ -389,8 +410,8 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
   }
 
   /* ---- 自分のプロフィール表示 ---- */
-  $("meAvatar").src = session.discord.avatar || "";
-  $("meName").textContent = session.discord.name;
+  C.setAvatar($("meAvatar"), session);
+  $("meName").textContent = C.Session.displayName(session);
   $("meRank").textContent = C.rankLabel(session.riot.rank);
   $("meRank").style.color = C.rankColor(session.riot.rank);
   $("logoutBtn").onclick = () => {
@@ -417,7 +438,8 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
 
   /* 権限ガードに弾かれたらトーストで知らせる */
   window.addEventListener("lb-denied", e => {
-    toast(((e.detail && e.detail.op) || "この操作") + "は主催のみが行えます");
+    const d = e.detail || {};
+    toast(d.msg || ((d.op || "この操作") + "は主催のみが行えます"));
   });
 
   /* 権限に応じて画面をロック */
@@ -449,7 +471,8 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     if (!C.canViewBoard(store.state.visibility, session)){
       $("mainWrap").style.display = "none";
       $("lockWrap").style.display = "";
-      $("lockWho").textContent = "ログイン中: " + (session.discord.name || "—");
+      $("lockWho").textContent = "ログイン中: " + (C.Session.displayName(session) || "—") +
+        "（" + (C.kindLabel(C.Session.kind(session)).replace("—", "ロールなし")) + "）";
       C.Riot.enabled()
         ? C.DiscordAuth.rolesCached().then(cat => renderNeed(cat)).catch(() => renderNeed([]))
         : renderNeed([]);
@@ -468,6 +491,9 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     store.upsertSelf(session);
     // 管理リンクにboardを引き継ぐ
     if (boardId !== "default") $("editorLink").href = "admin.html?board=" + encodeURIComponent(boardId);
+    // 進行中の試合（まだ記録していない最初の試合）を開く。全試合が記録済みなら結果を開く
+    const next = store.state.matches.findIndex(mt => !C.isRecorded(mt));
+    curMatch = next < 0 ? store.state.matchCount : next;
     render();
   });
   store.onChange(render);
@@ -506,11 +532,13 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
   /* ---- 設定 ---- */
   $("applySettings").onclick = () => {
     if (!IS_ADMIN){ toast("設定の変更は主催のみが行えます"); return; }
+    const mc = parseInt($("matchCountInput").value,10) || 1;
+    const tc = parseInt($("tableCountInput").value,10) || 1;
+    const lost = store.state.matches.some((mt, m) => mt.tables.some((tb, t) =>
+      (m >= mc || t >= tc) && Object.keys(tb.placements).length));
+    if (lost && !confirm("減らす試合・卓に入っている順位とポイントが消えます。よろしいですか？")) return;
     store.setBoardTitle($("titleInput").value);
-    store.setSettings({
-      matchCount: parseInt($("matchCountInput").value,10) || 1,
-      tableCount: parseInt($("tableCountInput").value,10) || 1
-    });
+    store.setSettings({ matchCount: mc, tableCount: tc });
     toast("設定を反映しました");
   };
 
@@ -525,28 +553,159 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
   };
 
   /* ---- 自動組卓 ---- */
-  $("assignMethod").onchange = () => {
-    const m = $("assignMethod").value;
-    $("assignRole").style.display = (m === "roleBalance" || m === "roleGroup") ? "" : "none";
-  };
   $("assignBtn").onclick = () => {
-    if (curMatch >= store.state.matchCount) return;
     const method = $("assignMethod").value;
     const roleId = $("assignRole").value || null;
     if (method === "roleBalance" && !roleId){ toast("分散する立場を選んでください"); return; }
-    const r = store.autoAssign(curMatch, { method, roleId });
-    if (r) toast(`配置しました（${r.assigned}人${r.dropped ? " / 溢れ"+r.dropped+"人" : ""}）`);
+    doAssign({ method, roleId });
   };
-  $("clearSeatsBtn").onclick = () => {
-    if (curMatch >= store.state.matchCount) return;
-    if (confirm("この試合の全卓の配置と順位をクリアしますか？")) store.clearMatchSeats(curMatch);
-  };
+  function doAssign(opts){
+    const s = store.state, m = curMatch;
+    if (m >= s.matchCount) return;
+    if (!C.presentUnits(s, m).length){ toast("この試合に参加する人がいません"); return; }
+    if (C.matchCheck(s, m).ranked &&
+        !confirm("卓を組み直すと、この試合に入れた順位が消えます。よろしいですか？")) return;
+    if (opts.method === "points"){
+      const open = s.matches.slice(0, m).map((mt, i) => C.isRecorded(mt) ? 0 : i + 1).filter(Boolean);
+      if (open.length && !confirm("第" + open.join("・") + "試合がまだ記録されていません。\nいま入っている順位だけでポイントを計算して卓を組みますか？")) return;
+    }
+    const r = store.autoAssign(m, opts);
+    const unit = C.isDouble(s) ? "組" : "人";
+    if (r) toast("配置しました（" + r.assigned + unit + "）" +
+      (r.dropped ? "。定員を超えた" + r.dropped + unit + "は席に着いていません" : ""));
+  }
+
+  /* ---- 試合の記録 ---- */
+  function doRecord(){
+    const s = store.state, m = curMatch;
+    let r = store.recordMatch(m);
+    if (r.reason === "norank"){ toast("まだ順位が入っていません"); return; }
+    if (r.reason === "dup"){
+      toast("同じ順位が重なっています（" + r.check.dups.map(d => "卓" + (d.t+1) + "の" + d.rank + "位").join("・") + "）");
+      return;
+    }
+    if (r.reason === "missing"){
+      const names = r.check.missing.map(x => C.unitName(s, x.uid)).join("・");
+      if (!confirm("順位が入っていない人がいます（" + names + "）。\n0ptのまま記録しますか？")) return;
+      r = store.recordMatch(m, { allowMissing: true });
+    }
+    if (!r.ok) return;
+    toast("第" + (m+1) + "試合を記録しました");
+    goNext();
+  }
+  // まだ記録していない次の試合へ。無ければ結果へ
+  function goNext(){
+    const s = store.state;
+    let n = curMatch + 1;
+    while (n < s.matchCount && C.isRecorded(s.matches[n])) n++;
+    if (n >= s.matchCount) n = s.matches.findIndex(mt => !C.isRecorded(mt));
+    curMatch = n < 0 ? s.matchCount : n;
+    selectedPid = null;
+    render();
+  }
+
+  function renderFlow(s){
+    const box = $("flow");
+    box.innerHTML = "";
+    const m = curMatch, mt = s.matches[m];
+    if (!mt) return;
+    const rec = C.isRecorded(mt), ck = C.matchCheck(s, m);
+    const unit = C.isDouble(s) ? "組" : "人";
+    const stage = rec ? 3 : !ck.seated ? 0 : ck.missing.length || ck.dups.length ? 1 : 2;
+
+    const head = document.createElement("div");
+    head.className = "flow-head";
+    head.innerHTML = "<b>第" + (m+1) + "試合 / 全" + s.matchCount + "試合</b>" +
+      ["1 卓立て", "2 順位入力" + (ck.seated ? " " + ck.ranked + "/" + ck.seated : ""), "3 記録"]
+        .map((x, i) => '<span class="fstep' + (i < stage ? " done" : i === stage ? " now" : "") + '">' +
+          (i < stage ? "✓ " : "") + x + "</span>").join("");
+    box.appendChild(head);
+
+    const msg = document.createElement("div");
+    msg.className = "flow-msg";
+    const waiting = C.presentUnits(s, m).length - ck.seated;
+    if (rec) msg.textContent = "記録済みです。ポイントは全体順位に入っています。";
+    else if (!IS_ADMIN) msg.textContent = ["主催が卓を組むのを待っています。", "この卓で対戦してください。順位は主催が入力します。", "順位がそろいました。主催の記録を待っています。"][stage];
+    else if (stage === 0) msg.textContent = "ボタンで自動配置するか、参加者を席へドラッグして配置します。配置したあとも自由に動かせます。";
+    else msg.textContent = (stage === 1
+        ? (ck.dups.length ? "同じ順位が重なっています（赤い欄）。" : "対戦が終わったら、各席で順位を選んでください。ポイントはすぐ全体順位に入ります。")
+        : "順位がそろいました。記録すると次の試合に進みます。") +
+      (waiting > 0 ? "（参加にチェックがあり、席に着いていない人: " + waiting + unit + "）" : "");
+    box.appendChild(msg);
+
+    const btns = document.createElement("div");
+    btns.className = "flow-btns";
+    const add = (label, cls, fn) => {
+      const b = document.createElement("button");
+      b.className = "mini" + (cls ? " " + cls : "");
+      b.textContent = label;
+      b.onclick = fn;
+      btns.appendChild(b);
+    };
+    const last = s.matches.every((x, i) => i === m || C.isRecorded(x));
+    if (rec){
+      add(last ? "全体順位を見る" : "次の試合へ", "grad", goNext);
+      if (IS_ADMIN) add("記録を取り消して直す", "", () => {
+        const later = s.matches.slice(m + 1).some(x => x.tables.some(tb => tb.seats.some(Boolean)));
+        if (confirm("第" + (m+1) + "試合の記録を取り消して、直せるようにしますか？\n（席と順位は残ります）" +
+          (later ? "\nこのあとの試合の卓は、自動では組み直されません。" : ""))) store.reopenMatch(m);
+      });
+    } else if (IS_ADMIN){
+      add("ランダムで卓立て", stage === 0 ? "grad" : "", () => doAssign({ method: "random" }));
+      if (m > 0) add("ポイントが近い人で卓立て", stage === 0 ? "grad" : "", () => doAssign({ method: "points" }));
+      if (ck.seated){
+        add("配置クリア", "", () => {
+          if (confirm("この試合の全卓の配置と順位をクリアしますか？")) store.clearMatchSeats(m);
+        });
+        add(last ? "この試合を記録して終了" : "この試合を記録して次へ", stage === 2 ? "grad" : "", doRecord);
+      }
+    }
+    if (btns.childNodes.length) box.appendChild(btns);
+  }
+
+  /* 順位のプルダウン（席と結果タブで共通） */
+  function placeSelect(s, m, t, pid){
+    const tb = s.matches[m].tables[t];
+    const rk = tb.placements[pid] || 0;
+    const sel = document.createElement("select");
+    sel.className = "place";
+    if (rk && tb.seats.some(x => x && x !== pid && tb.placements[x] === rk)) sel.classList.add("dup");
+    sel.setAttribute("aria-label", C.unitName(s, pid) + " の順位");
+    let h = '<option value="">—</option>';
+    for (let n = 1; n <= C.slotCount(s); n++) h += `<option value="${n}" ${rk===n?"selected":""}>${n}位</option>`;
+    sel.innerHTML = h;
+    sel.onclick = e => e.stopPropagation();      // 席のクリック（＝外す確認）にしない
+    sel.onchange = () => store.setPlacement(m, t, pid, parseInt(sel.value,10) || 0);
+    return sel;
+  }
+  function fetchButton(m, t){
+    const btn = document.createElement("button");
+    btn.className = "mini";
+    btn.textContent = "順位を自動取得";
+    btn.onclick = () => autoFetch(m, t, btn);
+    return btn;
+  }
+  function appendRank(s, seat, t, pid){
+    if (canArrange()){ seat.appendChild(placeSelect(s, curMatch, t, pid)); return; }
+    const rk = s.matches[curMatch].tables[t].placements[pid];
+    if (!rk) return;
+    const pill = document.createElement("span");
+    pill.className = "rankpill num";
+    pill.textContent = rk + "位";
+    seat.appendChild(pill);
+  }
 
   /* =============================================================
      描画
      ============================================================= */
+  // 開いている試合が記録済みか／いま席や順位を動かせるか
+  function curRecorded(){ return C.isRecorded(store.state.matches[curMatch]); }
+  function canArrange(){ return IS_ADMIN && !curRecorded(); }
+
   function render(){
     const s = store.state;
+    const sid = store.selfId();
+    if (sid && sid !== myPid){ myPid = sid; store.setActor({ pid: myPid, isAdmin: IS_ADMIN }); }
     if (curMatch > s.matchCount) curMatch = 0;
 
     $("boardTitle").textContent = s.title || "TFT リーダーボード";
@@ -564,7 +723,12 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     const isResults = curMatch >= s.matchCount;
     document.querySelector(".pbar").style.display = isResults ? "none" : "";
     $("tables").style.display = isResults ? "none" : "";
-    $("dndHint").style.display = (isResults || !IS_ADMIN) ? "none" : "";
+    const rec = !isResults && curRecorded();
+    document.body.classList.toggle("recorded", rec);
+    $("flow").style.display = isResults ? "none" : "";
+    document.querySelector(".assign-row").style.display = rec ? "none" : "";
+    ["allOn","allOff","filterOn"].forEach(id => { $(id).style.display = rec ? "none" : ""; });
+    $("dndHint").style.display = (isResults || !canArrange()) ? "none" : "";
     // アイコンは残して、文だけ入れ替える
     {
       const sp = $("dndHint").querySelector("span");
@@ -578,7 +742,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     renderNoPair(s);
 
     if (isResults) renderResults(s);
-    else { renderPops(s); renderTables(s); }
+    else { renderFlow(s); renderPops(s); renderTables(s); }
   }
 
   /* ペアが決まっていない人の案内（ダブルアップのときだけ） */
@@ -653,7 +817,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     for (let m = 0; m < s.matchCount; m++){
       const b = document.createElement("button");
       b.className = "mtab" + (curMatch === m ? " on" : "");
-      b.textContent = "第" + (m+1) + "試合";
+      b.textContent = (C.isRecorded(s.matches[m]) ? "✓ " : "") + "第" + (m+1) + "試合";
       b.onclick = () => { curMatch = m; selectedPid = null; render(); };
       box.appendChild(b);
     }
@@ -681,8 +845,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       const row = document.createElement("div");
       row.className = "m";
       const img = document.createElement("img");
-      img.src = (p.discord && p.discord.avatar) || "";
-      img.onerror = function(){ this.style.visibility = "hidden"; };
+      C.setAvatar(img, p);
       const nm = document.createElement("div");
       nm.className = "nm";
       nm.textContent = p.name + (p.id === myPid ? " ⭐" : "");
@@ -719,13 +882,14 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       return;
     }
     let present = 0;
+    const pts = C.pointsBefore(s, curMatch);
     teams.forEach(tm => {
       const ms = C.teamMembers(s, tm);
       const isOn = Array.isArray(s.matches[curMatch] && s.matches[curMatch].present)
         ? s.matches[curMatch].present.includes(tm.id) : true;
       if (isOn) present++;
       const mine = ms.some(p => p.id === myPid);
-      const canToggle = IS_ADMIN || mine;
+      const canToggle = (IS_ADMIN || mine) && !curRecorded();
       const dim = roleFilter && !ms.some(p => C.hasRole(p, roleFilter));
       const pop = document.createElement("div");
       pop.dataset.pid = tm.id;                  // ★ DnD は席と同じIDで動く
@@ -733,7 +897,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
         + (selectedPid === tm.id ? " sel" : "")
         + (isOn ? "" : " off")
         + (dim ? " dim" : "");
-      if (IS_ADMIN && isOn) pop.title = "ドラッグして卓へ（タップで選択してから卓をタップでもOK）";
+      if (canArrange() && isOn) pop.title = "ドラッグして卓へ（タップで選択してから卓をタップでもOK）";
 
       const cb = document.createElement("input");
       cb.type = "checkbox";
@@ -753,13 +917,13 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       info.style.minWidth = "0";
       const tn = document.createElement("div");
       tn.className = "tname";
-      tn.textContent = C.teamLabel(s, tm);
+      tn.textContent = C.teamLabel(s, tm) + ptLabel(pts, tm.id);
       info.appendChild(tn);
       info.appendChild(duoEl(s, tm));
       pop.appendChild(info);
 
       pop.onclick = () => {
-        if (!IS_ADMIN) return;
+        if (!canArrange()) return;
         if (!isOn){ toast("不参加のチームは配置できません（チェックを入れてください）"); return; }
         selectedPid = (selectedPid === tm.id) ? null : tm.id;
         render();
@@ -769,6 +933,9 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     $("presentCount").textContent = present;
     $("rosterCount").textContent = teams.length;
   }
+
+  // この試合が始まる時点の累計pt（2試合目から出す）
+  function ptLabel(pts, id){ return curMatch > 0 ? " ・ 累計" + (pts[id] || 0) + "pt" : ""; }
 
   function renderPops(s){
     if (C.isDouble(s)) return renderTeamPops(s);
@@ -789,18 +956,19 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     }
 
     const NEW_MS = 10 * 60 * 1000;   // 入場から10分は「新着」扱い
+    const pts = C.pointsBefore(s, curMatch);
     s.roster.forEach(p => {
       const isOn = C.isPresent(s, curMatch, p.id);
       if (isOn) present++;
       const mine = (p.id === myPid);
-      const canToggle = IS_ADMIN || mine;
+      const canToggle = (IS_ADMIN || mine) && !curRecorded();
       const pop = document.createElement("div");
       pop.dataset.pid = p.id;
       pop.className = "pop"
         + (selectedPid === p.id ? " sel" : "")
         + (isOn ? "" : " off")
         + (roleFilter && !C.hasRole(p, roleFilter) ? " dim" : "");
-      if (IS_ADMIN && isOn) pop.title = "ドラッグして卓の席へ（タップで選択してから席をタップでもOK）";
+      if (canArrange() && isOn) pop.title = "ドラッグして卓の席へ（タップで選択してから席をタップでもOK）";
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = isOn;
@@ -813,8 +981,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       };
       pop.appendChild(cb);
       const img = document.createElement("img");
-      img.src = (p.discord && p.discord.avatar) || "";
-      img.onerror = function(){ this.style.visibility = "hidden"; };
+      C.setAvatar(img, p);
       pop.appendChild(img);
       const info = document.createElement("div");
       info.style.minWidth = "0";
@@ -830,7 +997,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       }
       const pr = document.createElement("div");
       pr.className = "pr";
-      pr.textContent = C.rankLabel(p.rank);
+      pr.textContent = C.rankLabel(p.rank) + ptLabel(pts, p.id);
       pr.style.color = C.rankColor(p.rank);
       const rd = document.createElement("div");
       rd.className = "rdots";
@@ -843,7 +1010,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       info.appendChild(pn); info.appendChild(pr); info.appendChild(rd);
       pop.appendChild(info);
       pop.onclick = () => {
-        if (!IS_ADMIN) return; // 一般プレイヤーは配置操作なし
+        if (!canArrange()) return; // 一般プレイヤーは配置操作なし
         if (!isOn){ toast("不参加の選手は配置できません（チェックを入れてください）"); return; }
         selectedPid = (selectedPid === p.id) ? null : p.id;
         render();
@@ -860,11 +1027,13 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     box.innerHTML = "";
     const mt = s.matches[curMatch];
     if (!mt) return;
+    const pts = C.pointsBefore(s, curMatch);
     mt.tables.forEach((tb, t) => {
       const card = document.createElement("div");
       card.className = "tablecard";
       const h = document.createElement("h3");
       h.innerHTML = `<span class="tno num">${t+1}</span> 卓 ${t+1}`;
+      if (canArrange() && tb.seats.some(Boolean)) h.appendChild(fetchButton(curMatch, t));
       card.appendChild(h);
       const seats = document.createElement("div");
       seats.className = "seats";
@@ -884,19 +1053,13 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
           info.style.flex = "1";
           const tn = document.createElement("div");
           tn.className = "tname";
-          tn.textContent = C.teamLabel(s, pid);
+          tn.textContent = C.teamLabel(s, pid) + ptLabel(pts, pid);
           info.appendChild(tn);
           info.appendChild(duoEl(s, tm));
           seat.appendChild(info);
-          const rk = tb.placements[pid];
-          if (rk){
-            const pill = document.createElement("span");
-            pill.className = "rankpill num";
-            pill.textContent = rk + "位";
-            seat.appendChild(pill);
-          }
+          appendRank(s, seat, t, pid);
           seat.onclick = () => {
-            if (!IS_ADMIN) return;
+            if (!canArrange()) return;
             if (selectedPid && selectedPid !== pid){
               store.assignSeat(curMatch, t, si, selectedPid);
               selectedPid = null;
@@ -907,27 +1070,25 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
         } else if (pid){
           const p = C.playerById(s, pid);
           const img = document.createElement("img");
-          img.src = (p && p.discord && p.discord.avatar) || "";
-          img.onerror = function(){ this.style.visibility = "hidden"; };
+          C.setAvatar(img, p);
           seat.appendChild(img);
           const sn = document.createElement("div");
           sn.className = "sn";
           sn.textContent = p ? p.name : "—";
+          if (curMatch > 0){
+            const sm = document.createElement("small");
+            sm.textContent = "累計" + (pts[pid] || 0) + "pt";
+            sn.appendChild(sm);
+          }
           seat.appendChild(sn);
           const sr = document.createElement("div");
           sr.className = "sr";
           sr.textContent = (p && p.rank && p.rank.tier) ? p.rank.tier : "";
           sr.style.color = C.rankColor(p && p.rank);
           seat.appendChild(sr);
-          const rk = tb.placements[pid];
-          if (rk){
-            const pill = document.createElement("span");
-            pill.className = "rankpill num";
-            pill.textContent = rk + "位";
-            seat.appendChild(pill);
-          }
+          appendRank(s, seat, t, pid);
           seat.onclick = () => {
-            if (!IS_ADMIN) return;
+            if (!canArrange()) return;
             if (selectedPid && selectedPid !== pid){
               store.assignSeat(curMatch, t, si, selectedPid);
               selectedPid = null;
@@ -941,7 +1102,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
           em.textContent = (DBL ? "チーム枠 " : "空席 ") + (si+1);
           seat.appendChild(em);
           seat.onclick = () => {
-            if (!IS_ADMIN) return;
+            if (!canArrange()) return;
             if (!selectedPid){ toast(DBL ? "先にチームをタップして選択してください" : "先に参加者POPをタップして選択してください"); return; }
             store.assignSeat(curMatch, t, si, selectedPid);
             selectedPid = null;
@@ -985,7 +1146,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     }, { passive:false });
 
     function onDown(e){
-      if (!IS_ADMIN || d) return;
+      if (!canArrange() || d) return;
       if (e.button != null && e.button > 0) return;
       if (e.target.closest("input,select,button,a,textarea")) return;
       if (curMatch >= store.state.matchCount) return;      // 結果画面では無効
@@ -1048,13 +1209,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     function buildCard(p){
       const c = document.createElement("div");
       c.className = "dragcard";
-      const av = (p && p.discord && p.discord.avatar) || "";
-      if (av){
-        const img = document.createElement("img");
-        img.src = av;
-        img.onerror = function(){ this.remove(); };
-        c.appendChild(img);
-      }
+      c.appendChild(C.setAvatar(document.createElement("img"), p));
       const box = document.createElement("div");
       const nm = document.createElement("div");
       nm.textContent = p ? p.name : "選手";
@@ -1156,7 +1311,8 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
       const rows = C.overallStandings(s);
       const tbl = document.createElement("table");
       tbl.innerHTML = "<tr><th>順位</th><th>" + (DBL ? "チーム" : "選手") +
-        "</th><th style='text-align:right'>試合数</th><th style='text-align:right'>pt</th></tr>";
+        "</th>" + s.matches.map((_, m) => "<th class='mc'>" + (m+1) + "試合目</th>").join("") +
+        "<th style='text-align:right'>試合数</th><th style='text-align:right'>pt</th></tr>";
       rows.forEach((r, i) => {
         const tr = document.createElement("tr");
         const medal = i===0?"🥇":i===1?"🥈":i===2?"🥉":"";
@@ -1168,12 +1324,12 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
             ms.map(p => escapeHtml(p.name) + (p.rank && p.rank.tier ? "（" + escapeHtml(p.rank.tier) + "）" : "")).join(" ＋ ") +
             "</div>";
           who = '<td><div class="cellp">' +
-            ms.map(p => '<img src="' + ((p.discord && p.discord.avatar) || "") + '" onerror="this.style.visibility=\'hidden\'">').join("") +
+            ms.map(C.avatarHtml).join("") +
             "<div>" + who + "</div></div></td>";
         } else {
           const p = C.playerById(s, r.pid);
           who = `<td><div class="cellp">` +
-            `<img src="${(p && p.discord && p.discord.avatar) || ""}" onerror="this.style.visibility='hidden'">` +
+            C.avatarHtml(p) +
             `<div><div style="font-weight:900">${escapeHtml(r.name)}</div>` +
             `<div class="rbadge-sm" style="color:${C.rankColor(p && p.rank)}">${escapeHtml(C.rankLabel(p && p.rank))}</div></div>` +
           `</div></td>`;
@@ -1181,10 +1337,14 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
         tr.innerHTML =
           `<td class="rk num">${medal ? '<span class="medal">'+medal+'</span>' : (i+1)}</td>` +
           who +
+          r.per.map(v => `<td class="mc num">${v == null ? "—" : v}</td>`).join("") +
           `<td class="gm num">${r.games}</td><td class="pt num">${r.points}</td>`;
         tbl.appendChild(tr);
       });
-      card.appendChild(tbl);
+      const wrap = document.createElement("div");
+      wrap.className = "tblwrap";
+      wrap.appendChild(tbl);
+      card.appendChild(wrap);
       box.appendChild(card);
     }
 
@@ -1197,17 +1357,15 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
         card.className = "rescard";
         const h = document.createElement("h3");
         h.textContent = `第${m+1}試合 ・ 卓${t+1}`;
-        if (IS_ADMIN){
-          const btn = document.createElement("button");
-          btn.className = "mini grad";
-          btn.textContent = "順位を自動取得";
-          btn.onclick = () => autoFetch(m, t, btn);
-          h.appendChild(btn);
-        }
+        const rec = C.isRecorded(s.matches[m]);
+        const st = document.createElement("span");
+        st.className = "badge " + (rec ? "ok" : "warn");
+        st.textContent = rec ? "記録済み" : "未記録";
+        h.appendChild(st);
+        if (IS_ADMIN && !rec) h.appendChild(fetchButton(m, t));
         card.appendChild(h);
 
         const DBL2 = C.isDouble(s);
-        const PLACES = DBL2 ? [1,2,3,4] : [1,2,3,4,5,6,7,8];
         const tbl = document.createElement("table");
         tbl.innerHTML = "<tr><th>" + (DBL2 ? "チーム" : "選手") +
           "</th><th>順位</th><th style='text-align:right'>pt</th></tr>";
@@ -1220,20 +1378,16 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
           if (DBL2){
             const ms = C.teamMembers(s, pid);
             tdP.innerHTML = '<div class="cellp">' +
-              ms.map(x => '<img src="' + ((x.discord && x.discord.avatar) || "") + '" onerror="this.style.visibility=\'hidden\'">').join("") +
+              ms.map(C.avatarHtml).join("") +
               "<div><b>" + escapeHtml(C.teamLabel(s, pid)) + "</b>" +
               '<div class="rbadge-sm" style="color:var(--muted)">' +
               ms.map(x => escapeHtml(x.name)).join(" ＋ ") + "</div></div></div>";
           } else {
-            tdP.innerHTML = `<div class="cellp"><img src="${(p && p.discord && p.discord.avatar) || ""}" onerror="this.style.visibility='hidden'"><b>${escapeHtml(p ? p.name : "—")}</b></div>`;
+            tdP.innerHTML = `<div class="cellp">${C.avatarHtml(p)}<b>${escapeHtml(p ? p.name : "—")}</b></div>`;
           }
           const tdR = document.createElement("td");
-          if (IS_ADMIN){
-            const sel = document.createElement("select");
-            sel.className = "place";
-            sel.innerHTML = '<option value="">—</option>' + PLACES.map(n => `<option value="${n}" ${rk===n?"selected":""}>${n}位</option>`).join("");
-            sel.onchange = () => store.setPlacement(m, t, pid, parseInt(sel.value,10) || 0);
-            tdR.appendChild(sel);
+          if (IS_ADMIN && !rec){
+            tdR.appendChild(placeSelect(s, m, t, pid));
           } else {
             tdR.innerHTML = rk ? `<b class="num">${rk}位</b>` : '<span class="hint">—</span>';
           }
@@ -1250,6 +1404,14 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
   }
 
   /* ---- 順位の自動取得 ---- */
+  // ほかの卓・ほかの試合で反映済みの対戦（同じ対戦を2回使わない）
+  function usedMatches(m, t){
+    const out = [];
+    store.state.matches.forEach((mt, i) => mt.tables.forEach((tb, j) => {
+      if ((i !== m || j !== t) && tb.riotMatch && Object.keys(tb.placements).length) out.push(tb.riotMatch);
+    }));
+    return out;
+  }
   async function autoFetch(m, t, btn){
     const s = store.state;
     const tb = s.matches[m].tables[t];
@@ -1265,7 +1427,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
     try {
       btn.textContent = "取得中…";
       const r = await C.Riot.autoDetectTable(players, msg => { btn.textContent = "…"; },
-        { min: 2, mode: DBL ? "doubleup" : "solo" });
+        { min: 2, mode: DBL ? "doubleup" : "solo", exclude: usedMatches(m, t) });
       if (!r){
         toast(DBL
           ? "直近の履歴に、この卓のチームが2組以上そろったダブルアップの試合が見つかりませんでした。手入力してください"
@@ -1273,6 +1435,7 @@ body.viewer .pop:hover{transform:none;box-shadow:inset 0 0 0 1px var(--hairline-
         return;
       }
       Object.entries(r.placements).forEach(([pid, rank]) => store.setPlacement(m, t, pid, rank));
+      store.setTableSource(m, t, r.matchId);
       const unit = DBL ? "組" : "人";
       if (r.matched < r.total){
         const names = r.missingPids.map(pid => DBL ? C.teamLabel(s, pid) : C.nameOf(s, pid)).join("・");

@@ -8,7 +8,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta name="theme-color" content="#7CA455">
-<meta name="description" content="TFT の大会・スクリム用リーダーボード。Discord ログインで参加者を自動登録し、組卓と順位を共有できます。">
+<meta name="description" content="TFT の大会・スクリム用リーダーボード。Riot ID で参加者を自動登録し、組卓と順位を共有できます。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Zen+Kaku+Gothic+New:wght@400;500;700;900&display=swap" rel="stylesheet">
@@ -181,7 +181,7 @@
     <img class="mk" src="assets/mark.png" alt="" onerror="this.style.display='none'">
     <div class="tx">
       <h2>ようこそ。<br><span class="grad">ログインして参加</span>しましょう。</h2>
-      <p>Riot ID と Discord をつなぐと、自動で選手登録されて大会のボードに入場できます。
+      <p>合言葉と Riot ID だけで、自動で選手登録されて大会のボードに入場できます。
         はじめての方は <a class="gd" href="index.html">使い方</a> をどうぞ。</p>
     </div>
   </div>
@@ -265,9 +265,11 @@
     <div class="step-head">
       <div class="step-num">3</div>
       <h3>Discord でログイン</h3>
-      <span class="tag" id="dcTag">未ログイン</span>
+      <span class="tag" id="dcTag">任意</span>
     </div>
-    <div class="desc">取得するのは <b>表示名とアイコンだけ</b>です。サーバーのロールは読み取りません（参加していなくてOK）。</div>
+    <div class="desc">取得するのは <b>表示名とアイコンだけ</b>です。サーバーのロールは読み取りません（参加していなくてOK）。<br>
+      ログインしなければ、<b>Riot ID の名前とデフォルトアイコン</b>で表示されます。<br>
+      新しくグループを作る人はログインがおすすめです。ログインなしだと、主催として入れるのはこの端末だけになります。</div>
     <button class="btn discord" id="dcBtn">Discord でログイン</button>
     <div class="profile" id="dcProfile" style="display:none">
       <img id="dcAvatar" alt="">
@@ -284,9 +286,10 @@
     <div class="step-head">
       <div class="step-num">4</div>
       <h3>立場を選ぶ</h3>
-      <span class="tag" id="kindTag">未選択</span>
+      <span class="tag" id="kindTag">任意</span>
     </div>
-    <div class="desc">ボードでの<b>ロール代わり</b>になります。絞り込み・自動組卓・公開範囲で使われます。<br>あとから主催に変えてもらうこともできます。</div>
+    <div class="desc">ボードでの<b>ロール代わり</b>になります。絞り込み・自動組卓・公開範囲で使われます。<br>あとから主催に変えてもらうこともできます。<br>
+      選ばなければ<b>ロールなし</b>になります。もう一度押すと選択を外せます。</div>
     <div class="kinds">
       <button class="kind" data-kind="teacher">
         <span class="kcheck"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
@@ -307,16 +310,16 @@
   <!-- 入場 -->
   <div class="enter-area">
     <button class="btn big" id="enterBtn" disabled>ボードに入場する →</button>
-    <div class="note" id="enterNote">STEP 1〜4 をすべて完了すると入場できます。</div>
+    <div class="note" id="enterNote">STEP 1・2 が終わると入場できます。STEP 3・4 は任意です。</div>
   </div>
 
 </div>
 
 <script src="config.js"></script>
-<script src="core.js?v=cup15"></script>
+<script src="core.js?v=cup17"></script>
 <script>
 (function(){
-  const { Riot, DiscordAuth, Session, Groups, rankLabel, rankColor, kindLabel, kindOf } = window.LBCore;
+  const { Riot, DiscordAuth, Session, Groups, rankLabel, rankColor, kindLabel, setAvatar } = window.LBCore;
   const $ = id => document.getElementById(id);
   const CFG = window.MCC_LB_CONFIG || {};
 
@@ -436,9 +439,10 @@
 
   /* 共用のPCなどで、覚えている内容をぜんぶ消す */
   $("forgetBtn").onclick = () => {
-    if (!confirm("この端末に覚えている 合言葉・Riot ID・Discord・立場 をすべて消しますか？\n（ボード上の登録は残ります）")) return;
+    if (!confirm("この端末に覚えている 合言葉・Riot ID・Discord・立場 をすべて消しますか？\n（ボード上の登録は残ります）\n\nDiscordログインなしでグループを作った場合は、主催の権限もなくなります。")) return;
     try { localStorage.removeItem(DRAFT_KEY); } catch(e){}
     Session.clear();
+    Groups.forgetDevice();
     location.href = "login.html";
   };
   $("grpChange").onclick = () => {
@@ -562,12 +566,12 @@
       $("dcTag").textContent = "✓ ログイン済み";
       $("dcBtn").textContent = "別のアカウントでログインし直す";
       $("dcProfile").style.display = "flex";
-      $("dcAvatar").src = d.avatar || "";
+      setAvatar($("dcAvatar"), { discord: d });
       $("dcName").textContent = d.name || d.username;
       $("dcSub").textContent = "@" + (d.username || "");
     } else {
       $("cardDiscord").classList.remove("done");
-      $("dcTag").textContent = "未ログイン";
+      $("dcTag").textContent = "任意";
       $("dcBtn").textContent = "Discord でログイン";
       $("dcProfile").style.display = "none";
     }
@@ -581,11 +585,11 @@
     document.querySelectorAll(".kind").forEach(b =>
       b.classList.toggle("on", b.dataset.kind === k));
     $("cardKind").classList.toggle("done", !!k);
-    $("kindTag").textContent = k ? ("✓ " + kindLabel(k)) : "未選択";
+    $("kindTag").textContent = k ? ("✓ " + kindLabel(k)) : "任意";
     renderEnter();
   }
   document.querySelectorAll(".kind").forEach(b => {
-    b.onclick = () => { draft.kind = b.dataset.kind; saveDraft(draft); renderKind(); };
+    b.onclick = () => { draft.kind = (draft.kind === b.dataset.kind) ? "" : b.dataset.kind; saveDraft(draft); renderKind(); };
   });
   $("dcBtn").onclick = () => {
     const msg = $("dcMsg");
@@ -611,20 +615,17 @@
   /* ---- 入場 ---- */
   function renderEnter(){
     const grp  = !!(draft.group && Groups.isKey(draft.group.key));
-    const acc  = !!(draft.riot && draft.riot.puuid && draft.discord && draft.discord.id);
-    const kind = !!draft.kind;
-    const ok   = grp && acc && kind;
+    const acc  = !!(draft.riot && draft.riot.puuid);
+    const ok   = grp && acc;            // Discord と 立場 は任意
     $("enterBtn").disabled = !ok;
     let note;
     if (ok){
       note = (draft.group.name ? ("「" + draft.group.name + "」に ") : "") +
-             kindLabel(draft.kind) + " として入場します。自動で選手登録されます。";
+             (draft.kind ? kindLabel(draft.kind) + " として" : "ロールなしで") + "入場します。自動で選手登録されます。";
     } else if (!grp){
       note = "まず STEP 1 の合言葉を入れてください。";
-    } else if (!acc){
-      note = "あと STEP 2・3（Riot ID と Discord）です。";
     } else {
-      note = "あと STEP 4（先生 / 生徒）を選ぶだけです。";
+      note = "あと STEP 2 の Riot ID を確認するだけです。";
     }
     $("enterNote").textContent = note;
     $("enterBtn").textContent = "ボードに入場する →";
@@ -634,18 +635,22 @@
     btn.disabled = true;
     // ★ 保存するのは 名前 / ユーザー名 / アイコン / 立場 / グループ だけ。
     //   合言葉そのものも、古いサーバーのロールも保存しません。
-    const d0 = draft.discord || {};
-    const d = { id: d0.id, name: d0.name, username: d0.username, avatar: d0.avatar, kind: draft.kind };
+    //   Discord も立場も任意。なければ discord は null、kind は "" になる。
+    const kind = draft.kind || "";
+    const d0 = draft.discord;
+    const d = (d0 && d0.id)
+      ? { id: d0.id, name: d0.name, username: d0.username, avatar: d0.avatar, kind }
+      : null;
     const g = { key: draft.group.key, name: draft.group.name || "" };
     // グループの主催がまだ決まっていなければ、この人が主催になる
-    try { g.owner = await Groups.claimOwner(g.key, d.id); }
+    try { g.owner = await Groups.claimOwner(g.key, d && d.id); }
     catch(e){
       showMsg($("grpMsg"), "err", e.message);
       showRules(/ルール|権限|拒否/.test(e.message));
       btn.disabled = false;
       return;
     }
-    Session.set({ group: g, riot: draft.riot, discord: d, loggedInAt: Date.now() });
+    Session.set({ group: g, riot: draft.riot, discord: d, kind, loggedInAt: Date.now() });
     // ★ 下書きは消さない。
     //   ボードから出ても、合言葉・Riot ID・Discord・立場がそのまま残るので、
     //   次は「ボードに入場する」を押すだけで戻れます。
@@ -663,7 +668,7 @@
      足りないぶんだけ埋めれば再入場できます。 */
   const s = Session.get();
   if (s && Session.hasAccounts(s) && !draft.riot && !draft.discord){
-    draft = { riot: s.riot, discord: s.discord, kind: kindOf(s.discord) || "" };
+    draft = { riot: s.riot, discord: s.discord, kind: Session.kind(s) };
     const sg = Session.group(s);
     if (sg) draft.group = { key: sg.key, name: sg.name };
     saveDraft(draft);

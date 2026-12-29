@@ -5,11 +5,11 @@
    login.html / index.html / editor.html が読み込みます。
 
    ★ 選手（roster の1件）はログインしたユーザーそのもの:
-     { id: "u_<discordId>",
+     { id: "u_<discordId>",          // Discordなしで入った人は "r_<puuid>"
        name, nameLocked, riotId, puuid,
        rank: { tier, division, lp, queue },
-       discord: { id, name, username, avatar, kind:"teacher"|"student" },
-       roles: [{id, name, color}],   // ★ 先生 / 生徒 だけ。Discordのギルドロールは使いません。
+       discord: { id, name, username, avatar, kind:"teacher"|"student"|"" },  // Discordなしなら null
+       roles: [{id, name, color}],   // ★ 先生 / 生徒 だけ。選ばなかった人は空配列。
        kindLocked,                   // 管理者が立場を変えた印（再ログインで戻らない）
        joinedAt, updatedAt }
 
@@ -18,6 +18,9 @@
        roster:[player], matches:[{ tables:[{seats[8], placements{}}], present }],
        updatedAt }
      present: pid配列（null=全員参加）
+     matches[].recordedAt : 「この試合を記録する」を押した時刻（未記録なら無し）。
+                            記録済みの試合は、取り消すまで席・順位・出欠を変えられない。
+     tables[].riotMatch   : 順位を自動取得した対戦のID（同じ対戦を2回使わないため）
 
    ★ 権限（v2.1 で追加）:
      store.setActor({ pid, isAdmin }) を呼んでから使う。
@@ -85,6 +88,7 @@
      この版は Discord サーバーのロールを一切見ません。
      Discordからは「表示名」と「アイコン」だけを受け取り、
      ログイン時に本人が選んだ 先生 / 生徒 をロールの代わりに使います。
+     Discordログインも立場の選択も任意です。選ばなかった人は「ロールなし」になります。
      ロールの仕組み（絞り込み・自動組卓・公開範囲）はそのまま流用できるよう、
      選んだ立場を roles:[{id,name,color}] の形に変換して持たせています。
      ============================================================= */
@@ -173,7 +177,22 @@
     return new Error((what ? what + "：" : "") + (code || "不明なエラー"));
   }
 
+  /* この端末のID。Discordなしでグループを作った人を主催と見分けるためだけに使う。 */
+  const DEVICE_KEY = LSP + "-device";
+  function deviceId() {
+    let id = "";
+    try { id = localStorage.getItem(DEVICE_KEY) || ""; } catch (e) { }
+    if (!id) {
+      id = "d_" + Array.from(window.crypto.getRandomValues(new Uint8Array(16)))
+        .map(b => b.toString(16).padStart(2, "0")).join("");
+      try { localStorage.setItem(DEVICE_KEY, id); } catch (e) { }
+    }
+    return id;
+  }
+  function forgetDevice() { try { localStorage.removeItem(DEVICE_KEY); } catch (e) { } }
+
   const Groups = {
+    forgetDevice,
     normPass, hash: hashGroup, isKey: isGroupKey,
     // そのグループが既にあるか → { exists, name, createdAt }
     async get(gk) {
@@ -193,23 +212,28 @@
     },
     /* そのグループの主催をまだ誰も名乗っていなければ、この人を主催にする。
        → 戻り値 true = あなたがこのグループの主催
-       （グループを作った人が、そのまま最初の入場で主催になります） */
+       （グループを作った人が、そのまま最初の入場で主催になります）
+       Discordなしの人は、この端末だけが持つID（deviceId）で主催を覚えます。
+       Riot ID は誰でも打てる文字列なので、主催の判定には使いません。
+       あとで同じ端末からDiscordログインすると、主催はDiscordアカウントに移ります。 */
     async claimOwner(gk, discordId) {
-      const me = String(discordId || "");
-      if (!isGroupKey(gk) || !me) return false;
+      if (!isGroupKey(gk)) return false;
+      const dev = deviceId();
+      const me = String(discordId || "") || dev;
+      const canTake = owner => !owner || (owner === dev && me !== dev);
       const db = openDb();
       if (db) {
         try {
           const ref = db.collection(ICOL).doc("g_" + gk);
           const snap = await ref.get();
           const cur = snap.exists ? (snap.data() || {}) : {};
-          if (!cur.ownerId) { await ref.set({ ownerId: me }, { merge: true }); return true; }
+          if (canTake(cur.ownerId)) { await ref.set({ ownerId: me }, { merge: true }); return true; }
           return String(cur.ownerId) === me;
         } catch (e) { throw fsErr(e, "主催を決められませんでした"); }
       }
       const all = localGroups();
       const g = all[gk] || (all[gk] = { name: "", createdAt: Date.now() });
-      if (!g.ownerId) {
+      if (canTake(g.ownerId)) {
         g.ownerId = me;
         try { localStorage.setItem(GROUP_LS_KEY, JSON.stringify(all)); } catch (e) { }
         return true;
@@ -263,24 +287,32 @@
     },
     set(s) { try { localStorage.setItem(SESSION_KEY, JSON.stringify(s)); } catch (e) { } },
     clear() { try { localStorage.removeItem(SESSION_KEY); } catch (e) { } },
-    // ★ グループ（合言葉）＋ Riot ＋ Discord ＋ 立場 の4つがそろって「ログイン済み」。
+    // ★ グループ（合言葉）＋ Riot の2つがそろえば「ログイン済み」。Discord と 立場 は任意。
     //   足りない古いセッションは login.html に戻り、足りないぶんだけ埋めれば再入場できる。
     isComplete(s) {
       s = s || this.get();
       return !!(s && s.group && isGroupKey(s.group.key) &&
-                s.riot && s.riot.puuid && s.discord && s.discord.id && kindOf(s.discord));
+                s.riot && s.riot.puuid);
     },
     group(s) {
       s = s || this.get();
       const g = (s && s.group) || null;
       return (g && isGroupKey(g.key)) ? { key: g.key, name: g.name || "" } : null;
     },
-    // Riot と Discord だけ済んでいるか（login.html の下書き復元用）
+    // Riot が済んでいるか（login.html の下書き復元用）
     hasAccounts(s) {
       s = s || this.get();
-      return !!(s && s.riot && s.riot.puuid && s.discord && s.discord.id);
+      return !!(s && s.riot && s.riot.puuid);
     },
-    kind(s) { s = s || this.get(); return kindOf(s && s.discord); },
+    hasDiscord(s) { s = s || this.get(); return !!(s && s.discord && s.discord.id); },
+    // 立場。Discordありなら discord.kind、なしなら session.kind に入っている
+    kind(s) { s = s || this.get(); return kindOf(s); },
+    // 画面に出す名前。Discordなしなら Riot ID の名前
+    displayName(s) {
+      s = s || this.get();
+      if (!s) return "";
+      return (s.discord && (s.discord.name || s.discord.username)) || (s.riot && s.riot.gameName) || "";
+    },
     // 未ログインなら login.html へ（?board= と ?g= を引き継ぐ）
     require() {
       if (this.isComplete()) return this.get();
@@ -298,20 +330,22 @@
     toPlayer(s) {
       s = s || this.get();
       if (!this.isComplete(s)) return null;
+      const dc = this.hasDiscord(s);
+      const roles = kindRolesOf(s);
       return {
-        id: "u_" + s.discord.id,
-        name: s.discord.name || s.riot.gameName,
+        id: dc ? ("u_" + s.discord.id) : ("r_" + s.riot.puuid),
+        name: this.displayName(s),
         riotId: s.riot.gameName + "#" + s.riot.tagLine,
         puuid: s.riot.puuid,
         rank: s.riot.rank || null,
-        discord: {
+        discord: dc ? {
           id: s.discord.id, name: s.discord.name,
           username: s.discord.username, avatar: s.discord.avatar,
-          kind: kindOf(s.discord)
-        },
+          kind: kindOf(s)
+        } : null,
         // ★ 持ち込むのは 先生 / 生徒 だけ。古いセッションのギルドロールはここで落とす。
-        roles: kindRolesOf(s.discord),
-        staff: isStaffRoles(kindRolesOf(s.discord)),
+        roles: roles,
+        staff: isStaffRoles(roles),
         updatedAt: Date.now()
       };
     },
@@ -505,8 +539,8 @@
     if (v.mode !== "roles" || !v.roleIds.length) return true;
     if (isAdmin(session)) return true;
     const s = session || Session.get();
-    const roles = (s && s.discord && s.discord.roles) || [];
-    return roles.some(r => r && v.roleIds.includes(String(r.id)));
+    // ロールは本人が選んだ 先生 / 生徒。選んでいない人は限定ボードに入れない
+    return kindRolesOf(s).some(r => v.roleIds.includes(String(r.id)));
   }
   function visibilityLabel(visibility, roleCatalog) {
     const v = normVisibility(visibility);
@@ -557,6 +591,21 @@
       return false;
     }
     function guard(op) { return actor.isAdmin ? true : deny(op); }
+    // 記録済みの試合は、記録を取り消すまで動かせない
+    function locked(mt) {
+      if (!isRecorded(mt)) return false;
+      try {
+        window.dispatchEvent(new CustomEvent("lb-denied", {
+          detail: { msg: "この試合は記録済みです。直すときは「記録を取り消して直す」を押してください" }
+        }));
+      } catch (e) { }
+      return true;
+    }
+    function resetTable(tb) {
+      tb.seats = new Array(slotCount(state)).fill(null);
+      tb.placements = {};
+      delete tb.riotMatch;
+    }
 
     async function init() {
       gkey = gkOrThrow();
@@ -659,8 +708,9 @@
           let tb = s.matches[m].tables[t];
           if (!tb) { tb = emptyTable(s.mode); s.matches[m].tables[t] = tb; }
           if (!Array.isArray(tb.seats)) tb.seats = new Array(slots).fill(null);
-          // モードを切り替えたあとなど、席の数が合わなければ入れ直す
-          tb.seats = tb.seats.filter(id => id && unitOk(id));
+          // 空席の位置はそのまま残す。席の数が多すぎるとき（モード切り替え後など）だけ詰める
+          tb.seats = tb.seats.map(id => (id && unitOk(id)) ? id : null);
+          if (tb.seats.length > slots) tb.seats = tb.seats.filter(Boolean);
           while (tb.seats.length < slots) tb.seats.push(null);
           tb.seats.length = slots;
           if (!tb.placements || typeof tb.placements !== "object") tb.placements = {};
@@ -745,18 +795,16 @@
       const mc = Math.max(1, (patch.matchCount != null ? patch.matchCount : state.matchCount) | 0);
       const tc = Math.max(1, (patch.tableCount != null ? patch.tableCount : state.tableCount) | 0);
       // 既存データ温存でリサイズ
-      const next = buildMatches(mc, tc);
+      const next = buildMatches(mc, tc, state.mode);
       for (let m = 0; m < mc; m++) {
         const om = state.matches[m];
         if (!om) continue;
         for (let t = 0; t < tc; t++) {
           const old = om.tables[t];
-          if (old) {
-            if (Array.isArray(old.seats)) next[m].tables[t].seats = old.seats.slice(0, SEATS_PER_TABLE);
-            if (old.placements) next[m].tables[t].placements = old.placements;
-          }
+          if (old) next[m].tables[t] = old;
         }
         next[m].present = om.present || null;
+        if (isRecorded(om)) next[m].recordedAt = om.recordedAt;
       }
       state.matches = next;
       state.matchCount = mc;
@@ -766,16 +814,48 @@
 
     /* ---- ログインユーザーの登録（upsert）----
        権限に関係なく「自分自身」だけは登録・更新できる（＝自己登録）。
-       同じ discord.id なら情報を最新化（ランク・ロール・アバター）。
+       同じ人なら情報を最新化（ランク・ロール・アバター）。
        ★ nameLocked が立っている選手は、管理者が付けた表示名を保持する。 */
     /* 自分が roster から消えていたら入れ直す。
        他の人の書き込みで roster が丸ごと置き換わったとき（最後の書き手が勝つため）や、
        入場直後に最初のスナップショットが届いたときに効く。自己修復用。 */
+    /* 名簿から本人の行を探す。
+       Discordあり／なしのどちらで入っても1人1行になるよう、IDで見つからなければ
+       puuid でも探す。Discordありの人が引き継ぐのは、Discordなしの行だけ
+       （別のDiscordアカウントの行は別人のまま）。 */
+    function findSelf(p) {
+      return state.roster.find(x => x.id === p.id) ||
+        state.roster.find(x => x.puuid && x.puuid === p.puuid && (!p.discord || !x.discord)) || null;
+    }
+    // このボードでの自分の選手ID
+    function selfId() {
+      const p = selfSession && Session.toPlayer(selfSession);
+      if (!p) return null;
+      const me = findSelf(p);
+      return me ? me.id : p.id;
+    }
+    // 選手IDの付け替え（席・順位・出欠・チームも引き継ぐ）
+    function renamePlayerId(from, to) {
+      const sw = id => (id === from ? to : id);
+      state.roster.forEach(p => { p.id = sw(p.id); });
+      (state.teams || []).forEach(t => { t.members = t.members.map(sw); });
+      state.matches.forEach(mt => {
+        if (Array.isArray(mt.present)) mt.present = mt.present.map(sw);
+        mt.tables.forEach(tb => {
+          tb.seats = tb.seats.map(sw);
+          if (tb.placements[from] != null) {
+            tb.placements[to] = tb.placements[from];
+            delete tb.placements[from];
+          }
+        });
+      });
+    }
+
     function ensureSelf() {
       if (!selfSession) return;
       const p = Session.toPlayer(selfSession);
       if (!p) return;
-      if (state.roster.some(x => x.id === p.id)) return;
+      if (findSelf(p)) return;
       p.joinedAt = Date.now();
       state.roster.push(p);
       save();
@@ -785,9 +865,17 @@
       selfSession = session || selfSession;
       const p = Session.toPlayer(session);
       if (!p) return null;
-      const i = state.roster.findIndex(x => x.id === p.id);
-      if (i >= 0) {
-        const prev = state.roster[i];
+      const prev = findSelf(p);
+      if (prev) {
+        // Discordなしで入っていた人がログインした → 行をそのまま引き継ぐ
+        if (p.discord && prev.id !== p.id) renamePlayerId(prev.id, p.id);
+        // Discordありで登録済みの人が、Discordなしで入った → 登録済みの名前とアイコンを残す
+        if (!p.discord && prev.discord) {
+          p.id = prev.id;
+          p.name = prev.name;
+          p.discord = Object.assign({}, prev.discord, { kind: kindOf(p) });
+        }
+        const i = state.roster.indexOf(prev);
         const merged = Object.assign({}, prev, p, { joinedAt: prev.joinedAt || Date.now() });
         if (prev.nameLocked) { merged.name = prev.name; merged.nameLocked = true; }
         // 管理者が立場（先生/生徒）を変えていたら、本人の再ログインで戻さない
@@ -827,30 +915,31 @@
       save();
     }
     /* 立場（先生/生徒）の手動変更。
-       "" を渡すとロック解除＝次回ログインで本人が選んだものに戻る。 */
+       "" は「立場なし」に固定。
+       null を渡すとロック解除＝次回ログインで本人が選んだものに戻る。 */
     function setPlayerKind(pid, kind) {
       if (!guard("立場の変更")) return;
       const p = state.roster.find(x => x.id === pid);
       if (!p) return;
-      const r = kindRole(kind);
-      if (r) {
-        p.roles = [r];
+      if (kind != null) {
+        const r = kindRole(kind);
+        p.roles = r ? [r] : [];
         p.kindLocked = true;
-        if (p.discord) p.discord = Object.assign({}, p.discord, { kind: r.id });
+        if (p.discord) p.discord = Object.assign({}, p.discord, { kind: r ? r.id : "" });
       } else {
         p.kindLocked = false;
       }
       p.updatedAt = Date.now();
       save();
     }
-    // 表示名の手動設定（空文字でロック解除＝次回ログインでDiscord名に戻る）
+    // 表示名の手動設定（空文字でロック解除＝Discord名／Riot名に戻る）
     function setPlayerName(pid, name) {
       if (!guard("表示名の変更")) return;
       const p = state.roster.find(x => x.id === pid);
       if (!p) return;
       const nv = (name || "").trim();
       if (nv) { p.name = nv; p.nameLocked = true; }
-      else { p.nameLocked = false; p.name = (p.discord && p.discord.name) || p.name; }
+      else { p.nameLocked = false; p.name = (p.discord && p.discord.name) || (p.riotId || "").split("#")[0] || p.name; }
       p.updatedAt = Date.now();
       save();
     }
@@ -901,10 +990,8 @@
       // 席に入るものが変わる（選手 ↔ チーム）ので、配置と順位はいったん白紙にする
       state.matches.forEach(mt => {
         mt.present = null;
-        mt.tables.forEach(tb => {
-          tb.seats = new Array(slotCount(state)).fill(null);
-          tb.placements = {};
-        });
+        delete mt.recordedAt;
+        mt.tables.forEach(resetTable);
       });
       save();
     }
@@ -1006,13 +1093,14 @@
 
     /* ---- 席・順位 ---- */
     function assignSeat(matchIdx, tableIdx, seatIdx, pid) {
-      if (!guard("席の配置")) return;
+      if (!guard("席の配置") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       const kicked = tb.seats[seatIdx] || null;       // そこに座っていた人（居れば押し出される）
       // 同じ試合で既に座っていたら外す
       state.matches[matchIdx].tables.forEach(x => {
         const i = x.seats.indexOf(pid);
         if (i >= 0) x.seats[i] = null;
+        if (x !== tb) delete x.placements[pid];   // 別の卓で入れた順位は持ち越さない
       });
       tb.seats[seatIdx] = pid;
       if (kicked && kicked !== pid) {
@@ -1021,7 +1109,7 @@
       save();
     }
     function clearSeat(matchIdx, tableIdx, seatIdx) {
-      if (!guard("席のクリア")) return;
+      if (!guard("席のクリア") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       const pid = tb.seats[seatIdx];
       tb.seats[seatIdx] = null;
@@ -1034,7 +1122,7 @@
     function moveSeat(matchIdx, fromT, fromS, toT, toS) {
       if (!guard("席の入れ替え")) return;
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const a = mt.tables[fromT], b = mt.tables[toT];
       if (!a || !b) return;
       if (fromT === toT && fromS === toS) return;
@@ -1052,7 +1140,7 @@
     function unseatPlayer(matchIdx, pid) {
       if (!guard("席から外す")) return;
       const mt = state.matches[matchIdx];
-      if (!mt || !pid) return;
+      if (!mt || !pid || locked(mt)) return;
       mt.tables.forEach(tb => {
         const i = tb.seats.indexOf(pid);
         if (i >= 0) tb.seats[i] = null;
@@ -1061,22 +1149,60 @@
       save();
     }
     function setPlacement(matchIdx, tableIdx, pid, rank) {
-      if (!guard("順位の入力")) return;
+      if (!guard("順位の入力") || locked(state.matches[matchIdx])) return;
       const tb = state.matches[matchIdx].tables[tableIdx];
       if (rank) tb.placements[pid] = rank | 0;
       else delete tb.placements[pid];
       save();
     }
-    function clearMatchSeats(matchIdx) {
+    // 自動取得で使った対戦のIDを卓に控える
+    function setTableSource(matchIdx, tableIdx, riotMatchId) {
+      if (!guard("順位の入力") || locked(state.matches[matchIdx])) return;
+      state.matches[matchIdx].tables[tableIdx].riotMatch = String(riotMatchId || "");
+      save();
+    }
+    // opts.force … 記録済みの試合も、記録ごと消す（管理画面の一括クリア用）
+    function clearMatchSeats(matchIdx, opts) {
       if (!guard("配置のクリア")) return;
       const mt = state.matches[matchIdx];
       if (!mt) return;
-      mt.tables.forEach(tb => { tb.seats = new Array(slotCount(state)).fill(null); tb.placements = {}; });
+      if (opts && opts.force) delete mt.recordedAt;
+      if (locked(mt)) return;
+      mt.tables.forEach(resetTable);
       save();
     }
     function clearAllResults() {
       if (!guard("全結果のクリア")) return;
-      state.matches.forEach(mt => mt.tables.forEach(tb => { tb.placements = {}; }));
+      state.matches.forEach(mt => {
+        delete mt.recordedAt;
+        mt.tables.forEach(tb => { tb.placements = {}; delete tb.riotMatch; });
+      });
+      save();
+    }
+
+    /* ---- 試合の記録 ----
+       順位を入れ終わった試合を確定する。確定した試合は動かせなくなるので、
+       次の試合の「ポイントが近い順」の元になるptがあとからずれない。
+       戻り値 { ok, reason:"empty"|"norank"|"dup"|"missing", check } */
+    function recordMatch(matchIdx, opts) {
+      if (!guard("試合の記録")) return { ok: false, reason: "denied" };
+      const mt = state.matches[matchIdx];
+      if (!mt || locked(mt)) return { ok: false, reason: "denied" };
+      const check = matchCheck(state, matchIdx);
+      const ng = reason => ({ ok: false, reason, check });
+      if (!check.seated) return ng("empty");
+      if (!check.ranked) return ng("norank");
+      if (check.dups.length) return ng("dup");
+      if (check.missing.length && !(opts && opts.allowMissing)) return ng("missing");
+      mt.recordedAt = Date.now();
+      save();
+      return { ok: true, check };
+    }
+    function reopenMatch(matchIdx) {
+      if (!guard("記録の取り消し")) return;
+      const mt = state.matches[matchIdx];
+      if (!mt) return;
+      delete mt.recordedAt;
       save();
     }
     function resetBoard() {
@@ -1124,7 +1250,7 @@
     function setPresent(matchIdx, pid, on) {
       if (!actor.isAdmin && pid !== actor.pid) return deny("他の選手の出欠変更");
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const uid = unitOfPlayer(state, pid);
       if (!uid) return;                    // ダブルアップでペアが未設定
       const arr = materializePresent(matchIdx);
@@ -1140,7 +1266,7 @@
       if (!guard("出欠の一括変更")) return;
       // pids を渡すとその集合だけを対象にする（ロールフィルタ用）
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const target = Array.isArray(pids)
         ? [...new Set(pids.map(pid => unitOfPlayer(state, pid)).filter(Boolean))]
         : unitsOf(state);
@@ -1157,7 +1283,7 @@
     function setPresentByRole(matchIdx, roleId) {
       if (!guard("ロールによる出欠の一括変更")) return;
       const mt = state.matches[matchIdx];
-      if (!mt) return;
+      if (!mt || locked(mt)) return;
       const keep = unitsOf(state).filter(uid =>
         unitPlayers(state, uid).some(p => hasRole(p, roleId)));
       mt.present = keep;
@@ -1171,6 +1297,10 @@
          roleId: roleBalance / roleGroup で使うロールID（roleGroupは省略可）,
          limitRoleId: このロール保持者だけを対象にする（省略可）
        }
+       random      : 完全ランダム
+       points      : それまでの試合の累計ptが近い人どうしを同じ卓へ（同点の並びはランダム）
+       random / points で定員を超えたときは、出場回数が少ない人を優先して座らせる
+       （同じ人が続けて休みにならないように）。
        roleBalance : roleId 保持者を各卓へ均等に散らす（例: コーチを各卓1人ずつ）
        roleGroup   : 同じロールの人を同じ卓へ固める（roleId指定時はそのロール優先、
                      省略時は最上位ロールでグループ化） */
@@ -1179,7 +1309,7 @@
       opts = opts || {};
       const method = opts.method || "random";
       const mt = state.matches[matchIdx];
-      if (!mt) return null;
+      if (!mt || locked(mt)) return null;
       const tableCount = state.tableCount;
       const cap = tableCount * slotCount(state);
 
@@ -1197,22 +1327,6 @@
         }
         return arr;
       };
-      const cumPts = () => {
-        const pts = {};
-        ids.forEach(id => { pts[id] = 0; });
-        for (let m = 0; m < matchIdx; m++) {
-          const pm = state.matches[m];
-          if (!pm) continue;
-          pm.tables.forEach(tb => tb.seats.forEach(uid => {
-            if (uid && pts[uid] != null) {
-              const r = tb.placements[uid];
-              if (r) pts[uid] += pointsFor(state.mode, r);
-            }
-          }));
-        }
-        return pts;
-      };
-
       if (ids.length > cap) { dropped = ids.length - cap; }
 
       // 卓ごとの定員（均等配分）
@@ -1224,7 +1338,7 @@
       }
 
       // 席リセット
-      mt.tables.forEach(tb => { tb.seats = new Array(slotCount(state)).fill(null); tb.placements = {}; });
+      mt.tables.forEach(resetTable);
       const fill = new Array(tableCount).fill(0);
       const put = (t, pid) => {
         if (fill[t] >= counts[t]) return false;
@@ -1232,9 +1346,17 @@
         return true;
       };
 
+      if (method === "random" || method === "points") {
+        shuffle(ids);          // 同点・同回数の並びはここで決まる（sort は順序を保つ）
+        if (ids.length > cap) {
+          const played = gamesBefore(state, matchIdx);
+          ids.sort((a, b) => (played[a] || 0) - (played[b] || 0));
+          ids.length = cap;
+        }
+      }
       if (method === "points") {
-        const pts = cumPts();
-        ids.sort((a, b) => (pts[b] - pts[a]) || (Math.random() - 0.5));
+        const pts = pointsBefore(state, matchIdx);
+        ids.sort((a, b) => (pts[b] || 0) - (pts[a] || 0));
         let idx = 0;
         for (let t = 0; t < tableCount && idx < ids.length; t++)
           while (fill[t] < counts[t] && idx < ids.length) put(t, ids[idx++]);
@@ -1279,14 +1401,13 @@
         for (let t = 0; t < tableCount && idx < flat.length; t++)
           while (fill[t] < counts[t] && idx < flat.length) put(t, flat[idx++]);
       } else {
-        shuffle(ids);
         let idx = 0;
         for (let t = 0; t < tableCount && idx < ids.length; t++)
           while (fill[t] < counts[t] && idx < ids.length) put(t, ids[idx++]);
       }
 
       save();
-      return { assigned: Math.min(ids.length, cap), dropped, capacity: cap };
+      return { assigned: useCount, dropped, capacity: cap };
     }
 
     return {
@@ -1294,13 +1415,14 @@
       get state() { return state; },
       get mode() { return mode; },
       get boardId() { return boardId; },
-      setActor, getActor, canEdit,
+      setActor, getActor, canEdit, selfId,
       setMode, createTeam, setTeamMembers, setTeamName, removeTeam,
       autoPairTeams, addToTeam, removeFromTeam,
       setSettings, upsertSelf, updatePlayer, setPlayerName, setPlayerKind, removePlayer, setOptIn,
       assignSeat, clearSeat, moveSeat, unseatPlayer, setPlacement, mergeMembers,
       clearMatchSeats, clearAllResults, resetBoard, importState, loadBoardState,
       setPresent, setAllPresent, setPresentByRole, autoAssign,
+      recordMatch, reopenMatch, setTableSource,
       listBoards, setBoardTitle, setVisibility,
       _persistNow: persist
     };
@@ -1427,7 +1549,20 @@
      ============================================================= */
   function playerById(state, id) { return state.roster.find(p => p.id === id) || null; }
   function nameOf(state, id) { const p = playerById(state, id); return p ? p.name : "—"; }
-  function avatarOf(state, id) { const p = playerById(state, id); return (p && p.discord && p.discord.avatar) || ""; }
+  /* アイコン。Discordなし・画像なし・読み込み失敗のときはデフォルトアイコンにする。
+     player / session のどちらを渡してもよい。 */
+  const DEFAULT_AVATAR = "assets/default-avatar.svg";
+  function avatarUrl(x) { return (x && x.discord && x.discord.avatar) || DEFAULT_AVATAR; }
+  function setAvatar(img, x) {
+    img.onerror = function () { this.onerror = null; this.src = DEFAULT_AVATAR; };
+    img.src = avatarUrl(x);
+    return img;
+  }
+  function avatarHtml(x) {
+    const u = avatarUrl(x).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    return '<img src="' + u + '" alt="" onerror="this.onerror=null;this.src=\'' + DEFAULT_AVATAR + '\'">';
+  }
+  function avatarOf(state, id) { return avatarUrl(playerById(state, id)); }
   function hasRole(p, roleId) { return !!(p && Array.isArray(p.roles) && p.roles.some(r => r && r.id === roleId)); }
 
   // ボード上の全ロール一覧（pinnedOrder → position順）
@@ -1507,6 +1642,43 @@
     return pool.filter(id => set.has(id));
   }
 
+  /* ---- 試合の進行 ---- */
+  function isRecorded(mt) { return !!(mt && mt.recordedAt); }
+
+  // matchIdx より前の試合を { ユニットID: 値 } に足し上げる
+  function sumBefore(state, matchIdx, valueOf) {
+    const out = {};
+    (state.matches || []).slice(0, matchIdx).forEach(mt => mt.tables.forEach(tb => tb.seats.forEach(uid => {
+      if (uid) out[uid] = (out[uid] || 0) + valueOf(tb.placements[uid]);
+    })));
+    return out;
+  }
+  // その試合が始まる時点の累計pt（組卓に使う）
+  function pointsBefore(state, matchIdx) { return sumBefore(state, matchIdx, r => pointsFor(state.mode, r)); }
+  // その試合より前に席に着いた回数
+  function gamesBefore(state, matchIdx) { return sumBefore(state, matchIdx, () => 1); }
+
+  /* 順位の入力もれ・重なりを調べる。
+     { seated, ranked, missing:[{t, uid}], dups:[{t, rank, uids}] } */
+  function matchCheck(state, matchIdx) {
+    const res = { seated: 0, ranked: 0, missing: [], dups: [] };
+    const mt = state.matches[matchIdx];
+    if (!mt) return res;
+    mt.tables.forEach((tb, t) => {
+      const by = {};
+      tb.seats.forEach(uid => {
+        if (!uid) return;
+        res.seated++;
+        const r = tb.placements[uid];
+        if (!r) { res.missing.push({ t, uid }); return; }
+        res.ranked++;
+        (by[r] = by[r] || []).push(uid);
+      });
+      Object.keys(by).forEach(r => { if (by[r].length > 1) res.dups.push({ t, rank: +r, uids: by[r] }); });
+    });
+    return res;
+  }
+
   /* 卓の順位。pid はユニットID（ソロ=選手 / ダブルアップ=チーム）。
      ダブルアップのときは members に2人ぶんの選手が入ります。 */
   function tableStandings(state, matchIdx, tableIdx) {
@@ -1527,7 +1699,8 @@
   }
 
   /* 全体順位。ダブルアップでは「チームの累計pt」になります
-     （ポイントは人ではなくチームに付く、という決めごとのため）。 */
+     （ポイントは人ではなくチームに付く、という決めごとのため）。
+     per[m] は第m+1試合で取ったpt（出ていない・未入力なら null）。 */
   function overallStandings(state) {
     const totals = {};
     const dbl = isDouble(state);
@@ -1535,14 +1708,16 @@
       totals[uid] = {
         pid: uid, id: uid, name: unitName(state, uid),
         members: dbl ? teamMembers(state, uid) : [],
-        points: 0, games: 0
+        points: 0, games: 0, per: state.matches.map(() => null)
       };
     });
-    state.matches.forEach(mt => mt.tables.forEach(tb => {
+    state.matches.forEach((mt, m) => mt.tables.forEach(tb => {
       tb.seats.forEach(uid => {
         if (!uid || !totals[uid]) return;
         const rank = tb.placements[uid];
-        if (rank) { totals[uid].points += pointsFor(state.mode, rank); totals[uid].games += 1; }
+        if (!rank) return;
+        const pt = pointsFor(state.mode, rank);
+        totals[uid].points += pt; totals[uid].games += 1; totals[uid].per[m] = pt;
       });
     }));
     const rows = Object.values(totals).filter(r => r.games > 0 || r.points > 0);
@@ -1625,7 +1800,10 @@
          ・順位が 1〜8 で返ってきたら 1〜4 に直す（ceil(placement/2)）
          ・partner_group_id があれば、2人が同じ組かどうかも確かめる
        ※ Riot 側が 1〜4 と 1〜8 のどちらで返すかは試合によって変わりうるので、
-         その場の最大値を見て決めています。 */
+         その場の最大値を見て決めています。
+
+       opts.exclude … 使わない対戦IDの配列（ほかの試合で反映済みのもの）。
+         同じ顔ぶれで続けて対戦したとき、前の試合の順位を拾わないため。 */
     async autoDetectTable(players, onProgress, opts) {
       opts = opts || {};
       const dbl = opts.mode === "doubleup";
@@ -1650,7 +1828,7 @@
       valid.forEach(p => puOf(p).forEach(u => {
         if (bases.length < 3) bases.push({ pid: p.pid, puuid: u });
       }));
-      const seen = new Set();
+      const seen = new Set(opts.exclude || []);
       let fetched = 0;
       let best = null;
 
@@ -1771,10 +1949,10 @@
 
   /* ---- 公開 ---- */
   window.LBCore = {
-    VERSION: "cup-1.5",           // 各ページはこれを見て core.js が古くないか判定する
+    VERSION: "cup-1.7",           // 各ページはこれを見て core.js が古くないか判定する
     SEATS_PER_TABLE,
     pointsFor, makeStore,
-    playerById, nameOf, avatarOf,
+    playerById, nameOf, avatarOf, avatarUrl, setAvatar, avatarHtml,
     hasRole, rosterRoles, roleColorCss, fallbackRoleCatalog,
     KIND_ROLES, kindRole, kindLabel, kindOf, kindRolesOf,
     Groups, fsErr,
@@ -1787,6 +1965,7 @@
     teamsOf, teamById, teamOfPlayer, teamMembers, teamLabel, unpairedPlayers,
     unitsOf, unitName, unitPlayers, unitOfPlayer,
     tableStandings, overallStandings,
+    isRecorded, pointsBefore, matchCheck,
     Riot, DiscordAuth, RiotConfig, Session,
     rankLabel, rankColor
   };
