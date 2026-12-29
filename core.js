@@ -5,11 +5,11 @@
    login.html / index.html / editor.html が読み込みます。
 
    ★ 選手（roster の1件）はログインしたユーザーそのもの:
-     { id: "u_<discordId>",
+     { id: "u_<discordId>",          // Discordなしで入った人は "r_<puuid>"
        name, nameLocked, riotId, puuid,
        rank: { tier, division, lp, queue },
-       discord: { id, name, username, avatar, kind:"teacher"|"student" },
-       roles: [{id, name, color}],   // ★ 先生 / 生徒 だけ。Discordのギルドロールは使いません。
+       discord: { id, name, username, avatar, kind:"teacher"|"student"|"" },  // Discordなしなら null
+       roles: [{id, name, color}],   // ★ 先生 / 生徒 だけ。選ばなかった人は空配列。
        kindLocked,                   // 管理者が立場を変えた印（再ログインで戻らない）
        joinedAt, updatedAt }
 
@@ -85,6 +85,7 @@
      この版は Discord サーバーのロールを一切見ません。
      Discordからは「表示名」と「アイコン」だけを受け取り、
      ログイン時に本人が選んだ 先生 / 生徒 をロールの代わりに使います。
+     Discordログインも立場の選択も任意です。選ばなかった人は「ロールなし」になります。
      ロールの仕組み（絞り込み・自動組卓・公開範囲）はそのまま流用できるよう、
      選んだ立場を roles:[{id,name,color}] の形に変換して持たせています。
      ============================================================= */
@@ -173,7 +174,22 @@
     return new Error((what ? what + "：" : "") + (code || "不明なエラー"));
   }
 
+  /* この端末のID。Discordなしでグループを作った人を主催と見分けるためだけに使う。 */
+  const DEVICE_KEY = LSP + "-device";
+  function deviceId() {
+    let id = "";
+    try { id = localStorage.getItem(DEVICE_KEY) || ""; } catch (e) { }
+    if (!id) {
+      id = "d_" + Array.from(window.crypto.getRandomValues(new Uint8Array(16)))
+        .map(b => b.toString(16).padStart(2, "0")).join("");
+      try { localStorage.setItem(DEVICE_KEY, id); } catch (e) { }
+    }
+    return id;
+  }
+  function forgetDevice() { try { localStorage.removeItem(DEVICE_KEY); } catch (e) { } }
+
   const Groups = {
+    forgetDevice,
     normPass, hash: hashGroup, isKey: isGroupKey,
     // そのグループが既にあるか → { exists, name, createdAt }
     async get(gk) {
@@ -193,23 +209,28 @@
     },
     /* そのグループの主催をまだ誰も名乗っていなければ、この人を主催にする。
        → 戻り値 true = あなたがこのグループの主催
-       （グループを作った人が、そのまま最初の入場で主催になります） */
+       （グループを作った人が、そのまま最初の入場で主催になります）
+       Discordなしの人は、この端末だけが持つID（deviceId）で主催を覚えます。
+       Riot ID は誰でも打てる文字列なので、主催の判定には使いません。
+       あとで同じ端末からDiscordログインすると、主催はDiscordアカウントに移ります。 */
     async claimOwner(gk, discordId) {
-      const me = String(discordId || "");
-      if (!isGroupKey(gk) || !me) return false;
+      if (!isGroupKey(gk)) return false;
+      const dev = deviceId();
+      const me = String(discordId || "") || dev;
+      const canTake = owner => !owner || (owner === dev && me !== dev);
       const db = openDb();
       if (db) {
         try {
           const ref = db.collection(ICOL).doc("g_" + gk);
           const snap = await ref.get();
           const cur = snap.exists ? (snap.data() || {}) : {};
-          if (!cur.ownerId) { await ref.set({ ownerId: me }, { merge: true }); return true; }
+          if (canTake(cur.ownerId)) { await ref.set({ ownerId: me }, { merge: true }); return true; }
           return String(cur.ownerId) === me;
         } catch (e) { throw fsErr(e, "主催を決められませんでした"); }
       }
       const all = localGroups();
       const g = all[gk] || (all[gk] = { name: "", createdAt: Date.now() });
-      if (!g.ownerId) {
+      if (canTake(g.ownerId)) {
         g.ownerId = me;
         try { localStorage.setItem(GROUP_LS_KEY, JSON.stringify(all)); } catch (e) { }
         return true;
@@ -263,24 +284,32 @@
     },
     set(s) { try { localStorage.setItem(SESSION_KEY, JSON.stringify(s)); } catch (e) { } },
     clear() { try { localStorage.removeItem(SESSION_KEY); } catch (e) { } },
-    // ★ グループ（合言葉）＋ Riot ＋ Discord ＋ 立場 の4つがそろって「ログイン済み」。
+    // ★ グループ（合言葉）＋ Riot の2つがそろえば「ログイン済み」。Discord と 立場 は任意。
     //   足りない古いセッションは login.html に戻り、足りないぶんだけ埋めれば再入場できる。
     isComplete(s) {
       s = s || this.get();
       return !!(s && s.group && isGroupKey(s.group.key) &&
-                s.riot && s.riot.puuid && s.discord && s.discord.id && kindOf(s.discord));
+                s.riot && s.riot.puuid);
     },
     group(s) {
       s = s || this.get();
       const g = (s && s.group) || null;
       return (g && isGroupKey(g.key)) ? { key: g.key, name: g.name || "" } : null;
     },
-    // Riot と Discord だけ済んでいるか（login.html の下書き復元用）
+    // Riot が済んでいるか（login.html の下書き復元用）
     hasAccounts(s) {
       s = s || this.get();
-      return !!(s && s.riot && s.riot.puuid && s.discord && s.discord.id);
+      return !!(s && s.riot && s.riot.puuid);
     },
-    kind(s) { s = s || this.get(); return kindOf(s && s.discord); },
+    hasDiscord(s) { s = s || this.get(); return !!(s && s.discord && s.discord.id); },
+    // 立場。Discordありなら discord.kind、なしなら session.kind に入っている
+    kind(s) { s = s || this.get(); return kindOf(s); },
+    // 画面に出す名前。Discordなしなら Riot ID の名前
+    displayName(s) {
+      s = s || this.get();
+      if (!s) return "";
+      return (s.discord && (s.discord.name || s.discord.username)) || (s.riot && s.riot.gameName) || "";
+    },
     // 未ログインなら login.html へ（?board= と ?g= を引き継ぐ）
     require() {
       if (this.isComplete()) return this.get();
@@ -298,20 +327,22 @@
     toPlayer(s) {
       s = s || this.get();
       if (!this.isComplete(s)) return null;
+      const dc = this.hasDiscord(s);
+      const roles = kindRolesOf(s);
       return {
-        id: "u_" + s.discord.id,
-        name: s.discord.name || s.riot.gameName,
+        id: dc ? ("u_" + s.discord.id) : ("r_" + s.riot.puuid),
+        name: this.displayName(s),
         riotId: s.riot.gameName + "#" + s.riot.tagLine,
         puuid: s.riot.puuid,
         rank: s.riot.rank || null,
-        discord: {
+        discord: dc ? {
           id: s.discord.id, name: s.discord.name,
           username: s.discord.username, avatar: s.discord.avatar,
-          kind: kindOf(s.discord)
-        },
+          kind: kindOf(s)
+        } : null,
         // ★ 持ち込むのは 先生 / 生徒 だけ。古いセッションのギルドロールはここで落とす。
-        roles: kindRolesOf(s.discord),
-        staff: isStaffRoles(kindRolesOf(s.discord)),
+        roles: roles,
+        staff: isStaffRoles(roles),
         updatedAt: Date.now()
       };
     },
@@ -505,8 +536,8 @@
     if (v.mode !== "roles" || !v.roleIds.length) return true;
     if (isAdmin(session)) return true;
     const s = session || Session.get();
-    const roles = (s && s.discord && s.discord.roles) || [];
-    return roles.some(r => r && v.roleIds.includes(String(r.id)));
+    // ロールは本人が選んだ 先生 / 生徒。選んでいない人は限定ボードに入れない
+    return kindRolesOf(s).some(r => v.roleIds.includes(String(r.id)));
   }
   function visibilityLabel(visibility, roleCatalog) {
     const v = normVisibility(visibility);
@@ -766,16 +797,48 @@
 
     /* ---- ログインユーザーの登録（upsert）----
        権限に関係なく「自分自身」だけは登録・更新できる（＝自己登録）。
-       同じ discord.id なら情報を最新化（ランク・ロール・アバター）。
+       同じ人なら情報を最新化（ランク・ロール・アバター）。
        ★ nameLocked が立っている選手は、管理者が付けた表示名を保持する。 */
     /* 自分が roster から消えていたら入れ直す。
        他の人の書き込みで roster が丸ごと置き換わったとき（最後の書き手が勝つため）や、
        入場直後に最初のスナップショットが届いたときに効く。自己修復用。 */
+    /* 名簿から本人の行を探す。
+       Discordあり／なしのどちらで入っても1人1行になるよう、IDで見つからなければ
+       puuid でも探す。Discordありの人が引き継ぐのは、Discordなしの行だけ
+       （別のDiscordアカウントの行は別人のまま）。 */
+    function findSelf(p) {
+      return state.roster.find(x => x.id === p.id) ||
+        state.roster.find(x => x.puuid && x.puuid === p.puuid && (!p.discord || !x.discord)) || null;
+    }
+    // このボードでの自分の選手ID
+    function selfId() {
+      const p = selfSession && Session.toPlayer(selfSession);
+      if (!p) return null;
+      const me = findSelf(p);
+      return me ? me.id : p.id;
+    }
+    // 選手IDの付け替え（席・順位・出欠・チームも引き継ぐ）
+    function renamePlayerId(from, to) {
+      const sw = id => (id === from ? to : id);
+      state.roster.forEach(p => { p.id = sw(p.id); });
+      (state.teams || []).forEach(t => { t.members = t.members.map(sw); });
+      state.matches.forEach(mt => {
+        if (Array.isArray(mt.present)) mt.present = mt.present.map(sw);
+        mt.tables.forEach(tb => {
+          tb.seats = tb.seats.map(sw);
+          if (tb.placements[from] != null) {
+            tb.placements[to] = tb.placements[from];
+            delete tb.placements[from];
+          }
+        });
+      });
+    }
+
     function ensureSelf() {
       if (!selfSession) return;
       const p = Session.toPlayer(selfSession);
       if (!p) return;
-      if (state.roster.some(x => x.id === p.id)) return;
+      if (findSelf(p)) return;
       p.joinedAt = Date.now();
       state.roster.push(p);
       save();
@@ -785,9 +848,17 @@
       selfSession = session || selfSession;
       const p = Session.toPlayer(session);
       if (!p) return null;
-      const i = state.roster.findIndex(x => x.id === p.id);
-      if (i >= 0) {
-        const prev = state.roster[i];
+      const prev = findSelf(p);
+      if (prev) {
+        // Discordなしで入っていた人がログインした → 行をそのまま引き継ぐ
+        if (p.discord && prev.id !== p.id) renamePlayerId(prev.id, p.id);
+        // Discordありで登録済みの人が、Discordなしで入った → 登録済みの名前とアイコンを残す
+        if (!p.discord && prev.discord) {
+          p.id = prev.id;
+          p.name = prev.name;
+          p.discord = Object.assign({}, prev.discord, { kind: kindOf(p) });
+        }
+        const i = state.roster.indexOf(prev);
         const merged = Object.assign({}, prev, p, { joinedAt: prev.joinedAt || Date.now() });
         if (prev.nameLocked) { merged.name = prev.name; merged.nameLocked = true; }
         // 管理者が立場（先生/生徒）を変えていたら、本人の再ログインで戻さない
@@ -827,30 +898,31 @@
       save();
     }
     /* 立場（先生/生徒）の手動変更。
-       "" を渡すとロック解除＝次回ログインで本人が選んだものに戻る。 */
+       "" は「立場なし」に固定。
+       null を渡すとロック解除＝次回ログインで本人が選んだものに戻る。 */
     function setPlayerKind(pid, kind) {
       if (!guard("立場の変更")) return;
       const p = state.roster.find(x => x.id === pid);
       if (!p) return;
-      const r = kindRole(kind);
-      if (r) {
-        p.roles = [r];
+      if (kind != null) {
+        const r = kindRole(kind);
+        p.roles = r ? [r] : [];
         p.kindLocked = true;
-        if (p.discord) p.discord = Object.assign({}, p.discord, { kind: r.id });
+        if (p.discord) p.discord = Object.assign({}, p.discord, { kind: r ? r.id : "" });
       } else {
         p.kindLocked = false;
       }
       p.updatedAt = Date.now();
       save();
     }
-    // 表示名の手動設定（空文字でロック解除＝次回ログインでDiscord名に戻る）
+    // 表示名の手動設定（空文字でロック解除＝Discord名／Riot名に戻る）
     function setPlayerName(pid, name) {
       if (!guard("表示名の変更")) return;
       const p = state.roster.find(x => x.id === pid);
       if (!p) return;
       const nv = (name || "").trim();
       if (nv) { p.name = nv; p.nameLocked = true; }
-      else { p.nameLocked = false; p.name = (p.discord && p.discord.name) || p.name; }
+      else { p.nameLocked = false; p.name = (p.discord && p.discord.name) || (p.riotId || "").split("#")[0] || p.name; }
       p.updatedAt = Date.now();
       save();
     }
@@ -1294,7 +1366,7 @@
       get state() { return state; },
       get mode() { return mode; },
       get boardId() { return boardId; },
-      setActor, getActor, canEdit,
+      setActor, getActor, canEdit, selfId,
       setMode, createTeam, setTeamMembers, setTeamName, removeTeam,
       autoPairTeams, addToTeam, removeFromTeam,
       setSettings, upsertSelf, updatePlayer, setPlayerName, setPlayerKind, removePlayer, setOptIn,
@@ -1427,7 +1499,20 @@
      ============================================================= */
   function playerById(state, id) { return state.roster.find(p => p.id === id) || null; }
   function nameOf(state, id) { const p = playerById(state, id); return p ? p.name : "—"; }
-  function avatarOf(state, id) { const p = playerById(state, id); return (p && p.discord && p.discord.avatar) || ""; }
+  /* アイコン。Discordなし・画像なし・読み込み失敗のときはデフォルトアイコンにする。
+     player / session のどちらを渡してもよい。 */
+  const DEFAULT_AVATAR = "assets/default-avatar.svg";
+  function avatarUrl(x) { return (x && x.discord && x.discord.avatar) || DEFAULT_AVATAR; }
+  function setAvatar(img, x) {
+    img.onerror = function () { this.onerror = null; this.src = DEFAULT_AVATAR; };
+    img.src = avatarUrl(x);
+    return img;
+  }
+  function avatarHtml(x) {
+    const u = avatarUrl(x).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    return '<img src="' + u + '" alt="" onerror="this.onerror=null;this.src=\'' + DEFAULT_AVATAR + '\'">';
+  }
+  function avatarOf(state, id) { return avatarUrl(playerById(state, id)); }
   function hasRole(p, roleId) { return !!(p && Array.isArray(p.roles) && p.roles.some(r => r && r.id === roleId)); }
 
   // ボード上の全ロール一覧（pinnedOrder → position順）
@@ -1771,10 +1856,10 @@
 
   /* ---- 公開 ---- */
   window.LBCore = {
-    VERSION: "cup-1.5",           // 各ページはこれを見て core.js が古くないか判定する
+    VERSION: "cup-1.6",           // 各ページはこれを見て core.js が古くないか判定する
     SEATS_PER_TABLE,
     pointsFor, makeStore,
-    playerById, nameOf, avatarOf,
+    playerById, nameOf, avatarOf, avatarUrl, setAvatar, avatarHtml,
     hasRole, rosterRoles, roleColorCss, fallbackRoleCatalog,
     KIND_ROLES, kindRole, kindLabel, kindOf, kindRolesOf,
     Groups, fsErr,
